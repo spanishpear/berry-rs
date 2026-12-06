@@ -12,10 +12,10 @@
 //! parameter. All package names are pseudo-words produced from a syllable
 //! table; no real-world names are embedded.
 //!
-//! The output only uses constructs that the current `berry` parser accepts, so
-//! it can be used to compare parser implementations against each other.
+//! Standard output uses constructs accepted by the default `berry` parser.
+//! The opt-in compact format requires `berry::ParseOptions::extended()`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 // ---------------------------------------------------------------------------
@@ -376,6 +376,21 @@ pub struct Summary {
   pub descriptors: usize,
 }
 
+/// Lockfile representation; the standard variant preserves the original
+/// generator's byte-for-byte output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Format {
+  #[default]
+  Standard,
+  /// Opt-in instance graph with derivable resolutions, omitted workspace edges,
+  /// and graph records on a deterministic subset of entries.
+  CompactSparse,
+}
+
+/// Omitted dependencies indexed by the workspace path in its resolution.
+/// This implements `berry::WorkspaceEdgeSource` without filesystem access.
+pub type WorkspaceEdges = BTreeMap<String, Vec<(String, String)>>;
+
 fn header_count(rng: &mut Rng, weights: &[f64; 4], p: &Profile) -> usize {
   let i = rng.weighted(weights);
   if i < 3 {
@@ -399,7 +414,10 @@ fn fake_hash(rng: &mut Rng, hex_len: usize) -> String {
 }
 
 /// Pass 1: decide kinds, names, versions and descriptor ranges.
-#[allow(clippy::too_many_lines)] // Preserve the deterministic RNG ordering across entry kinds.
+#[expect(
+  clippy::too_many_lines,
+  reason = "Preserve deterministic RNG ordering across entry kinds."
+)]
 fn build_skeletons(rng: &mut Rng, p: &Profile, entries: usize) -> Vec<Skeleton> {
   #[allow(
     clippy::cast_precision_loss,
@@ -654,13 +672,19 @@ const CONDITIONS: &[&str] = &[
 ];
 
 /// Pass 2: render one entry's body (everything after the header line).
-#[allow(clippy::too_many_lines)]
+#[expect(
+  clippy::too_many_arguments,
+  clippy::too_many_lines,
+  reason = "Rendering needs the generator context and preserves the profile's field order."
+)]
 fn render_body(
   rng: &mut Rng,
   p: &Profile,
   sk: &[Skeleton],
   pools: &Pools,
   me: usize,
+  format: Format,
+  omitted: &mut Vec<(String, String)>,
   out: &mut String,
 ) {
   let s = &sk[me];
@@ -671,12 +695,19 @@ fn render_body(
     match s.kind {
       Kind::Workspace => {
         out.push_str("  version: 0.0.0-use.local\n");
-        let _ = writeln!(out, "  resolution: \"{}@workspace:{}\"", s.name, s.path);
+        // `workspace:.` is a valid path selector and sorts ahead of the
+        // generated package path. Retain the explicit resolution in that
+        // case so edge hydration looks up the intended workspace path.
+        if format == Format::Standard || s.ranges.iter().any(|range| range == "workspace:.") {
+          let _ = writeln!(out, "  resolution: \"{}@workspace:{}\"", s.name, s.path);
+        }
       }
       Kind::Npm => {
         let v = s.version.expect("npm version").text();
         let _ = writeln!(out, "  version: {v}");
-        let _ = writeln!(out, "  resolution: \"{}@npm:{v}\"", s.name);
+        if format == Format::Standard {
+          let _ = writeln!(out, "  resolution: \"{}@npm:{v}\"", s.name);
+        }
       }
       Kind::Patch => {
         let v = s.version.expect("patch version").text();
@@ -694,6 +725,15 @@ fn render_body(
       }
       Kind::Stub => unreachable!(),
     }
+  } else if format == Format::CompactSparse {
+    // Stubs have no version. Give them an explicit resolution so the compact
+    // npm derivation does not attempt to derive one from a missing version.
+    let _ = writeln!(
+      out,
+      "  resolution: \"{}@npm:{}\"",
+      s.name,
+      s.version.expect("stub version").text()
+    );
   }
 
   // dependencies
@@ -741,7 +781,19 @@ fn render_body(
     lines.dedup_by(|a, b| a.0 == b.0);
     if !lines.is_empty() {
       out.push_str("  dependencies:\n");
-      for (name, range) in &lines {
+      for (index, (name, range)) in lines.iter().enumerate() {
+        // Keep root: edges in the lockfile. Only workspace: edges can be
+        // restored by WorkspaceEdgeSource; retain one in three as a mixed
+        // written/omitted-edge fixture.
+        if format == Format::CompactSparse
+          && s.kind == Kind::Workspace
+          && range.starts_with("workspace:")
+          && index % 3 != 0
+        {
+          omitted.push((name.clone(), range.clone()));
+          dep_names.push(name.clone());
+          continue;
+        }
         out.push_str("    ");
         push_name_key(out, name);
         let _ = writeln!(out, ": \"{range}\"");
@@ -877,6 +929,36 @@ fn render_body(
     let _ = writeln!(out, "  conditions: {}", rng.pick(CONDITIONS));
   }
 
+  // Populate the optional graph slabs on a stable subset without changing
+  // the standard fixture or consuming extra random numbers. The virtual id
+  // is the suffix of its override target (no "virtual:" on the block key).
+  if format == Format::CompactSparse && me.is_multiple_of(16) {
+    out.push_str("  originalDescriptors:\n");
+    for range in s.ranges.iter().take(2) {
+      let _ = writeln!(out, "    - \"{}@{range}\"", s.name);
+    }
+    if let Some(name) = dep_names.first().or_else(|| peer_names.first()) {
+      let id = format!("{me:012x}");
+      out.push_str("  dependencyOverrides:\n    ");
+      push_name_key(out, name);
+      let _ = writeln!(out, ": \"virtual:{id}\"");
+      let _ = writeln!(out, "  virtuals:\n    {id}:");
+      out.push_str("      ");
+      push_name_key(out, name);
+      if let Some(target) = pools
+        .npm
+        .iter()
+        .map(|&index| &sk[index])
+        .find(|target| target.kind == Kind::Npm)
+      {
+        let version = target.version.expect("npm version").text();
+        let _ = writeln!(out, ": \"{}@npm:{version}\"", target.name);
+      } else {
+        out.push_str(": \"\"\n");
+      }
+    }
+  }
+
   if s.kind != Kind::Stub {
     let lang = if s.kind == Kind::Workspace {
       "unknown"
@@ -893,9 +975,34 @@ fn render_body(
 }
 
 /// Render the whole lockfile for exactly `entries` entries.
-fn render(seed: u64, entries: usize, profile: &Profile) -> (String, Summary) {
+fn render(
+  seed: u64,
+  entries: usize,
+  profile: &Profile,
+  format: Format,
+) -> (String, Summary, WorkspaceEdges) {
   let mut rng = Rng::new(seed);
-  let skeletons = build_skeletons(&mut rng, profile, entries);
+  let mut skeletons = build_skeletons(&mut rng, profile, entries);
+  if format == Format::CompactSparse {
+    // Each workspace must identify exactly one edge source. Duplicate
+    // basenames across scopes can otherwise generate the same path.
+    let mut paths = HashSet::new();
+    for (index, s) in skeletons.iter_mut().enumerate() {
+      if s.kind == Kind::Workspace && !paths.insert(s.path.clone()) {
+        let base = s.path.clone();
+        let mut suffix = index;
+        loop {
+          let candidate = format!("{base}-{suffix}");
+          if paths.insert(candidate.clone()) {
+            s.path = candidate;
+            s.ranges[0] = format!("workspace:{}", s.path);
+            break;
+          }
+          suffix += 1;
+        }
+      }
+    }
+  }
   let pools = Pools {
     ws: skeletons
       .iter()
@@ -930,6 +1037,7 @@ fn render(seed: u64, entries: usize, profile: &Profile) -> (String, Summary) {
 
   let mut rendered: Vec<(String, String)> = Vec::with_capacity(skeletons.len());
   let mut descriptors = 0usize;
+  let mut edges = WorkspaceEdges::new();
   for (i, s) in skeletons.iter().enumerate() {
     let mut descs: Vec<String> = s.ranges.iter().map(|r| format!("{}@{r}", s.name)).collect();
     descs.sort();
@@ -938,7 +1046,20 @@ fn render(seed: u64, entries: usize, profile: &Profile) -> (String, Summary) {
     header.push_str(&descs.join(", "));
     header.push_str("\":\n");
     let mut body = String::with_capacity(512);
-    render_body(&mut rng, profile, &skeletons, &pools, i, &mut body);
+    let mut omitted = Vec::new();
+    render_body(
+      &mut rng,
+      profile,
+      &skeletons,
+      &pools,
+      i,
+      format,
+      &mut omitted,
+      &mut body,
+    );
+    if format == Format::CompactSparse && s.kind == Kind::Workspace {
+      edges.insert(s.path.clone(), omitted);
+    }
     rendered.push((descs.join(", "), header + &body));
   }
   rendered.sort_by(|a, b| a.0.cmp(&b.0));
@@ -947,6 +1068,11 @@ fn render(seed: u64, entries: usize, profile: &Profile) -> (String, Summary) {
   out.push_str("# This file is generated by running \"yarn install\" inside your project.\n");
   out.push_str("# Manual changes might be lost - proceed with caution!\n\n");
   out.push_str("__metadata:\n  version: 8\n  cacheKey: 10\n");
+  if format == Format::CompactSparse {
+    out.push_str(
+      "  instanceGraph: 1\n  compactLockfile: workspaceEdges, workspaceResolutions, npmResolutions\n",
+    );
+  }
   for (_, text) in &rendered {
     out.push('\n');
     out.push_str(text);
@@ -958,7 +1084,7 @@ fn render(seed: u64, entries: usize, profile: &Profile) -> (String, Summary) {
     lines,
     descriptors,
   };
-  (out, summary)
+  (out, summary, edges)
 }
 
 /// What to generate.
@@ -978,18 +1104,55 @@ pub enum Target {
   clippy::cast_sign_loss
 )]
 pub fn generate(seed: u64, target: Target, profile: &Profile) -> (String, Summary) {
+  generate_with_format(seed, target, profile, Format::Standard)
+}
+
+/// Generate an explicit format, keeping `generate`'s standard output unchanged.
+#[must_use]
+pub fn generate_with_format(
+  seed: u64,
+  target: Target,
+  profile: &Profile,
+  format: Format,
+) -> (String, Summary) {
+  let (text, summary, _) = generate_inner(seed, target, profile, format);
+  (text, summary)
+}
+
+/// Generate a compact lockfile and the in-memory source needed to hydrate its
+/// omitted workspace edges. An empty list is present for every workspace.
+#[must_use]
+pub fn generate_compact_sparse_with_edges(
+  seed: u64,
+  target: Target,
+  profile: &Profile,
+) -> (String, Summary, WorkspaceEdges) {
+  generate_inner(seed, target, profile, Format::CompactSparse)
+}
+
+#[allow(
+  clippy::cast_precision_loss,
+  clippy::cast_possible_truncation,
+  clippy::cast_sign_loss
+)]
+fn generate_inner(
+  seed: u64,
+  target: Target,
+  profile: &Profile,
+  format: Format,
+) -> (String, Summary, WorkspaceEdges) {
   match target {
-    Target::Entries(n) => render(seed, n.max(1), profile),
+    Target::Entries(n) => render(seed, n.max(1), profile, format),
     Target::Bytes(bytes) => {
       let mut entries = ((bytes as f64 / profile.bytes_per_entry) as usize).max(1);
-      let mut best = render(seed, entries, profile);
+      let mut best = render(seed, entries, profile, format);
       for _ in 0..4 {
         let ratio = bytes as f64 / best.1.bytes as f64;
         if (ratio - 1.0).abs() < 0.005 {
           break;
         }
         entries = ((entries as f64 * ratio) as usize).max(1);
-        best = render(seed, entries, profile);
+        best = render(seed, entries, profile, format);
       }
       best
     }

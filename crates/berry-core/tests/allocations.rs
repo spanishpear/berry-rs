@@ -299,6 +299,7 @@ fn allocation_counts() {
   let lf = options.parse(&dense).unwrap();
   assert_eq!(lf.len(), 20);
   assert_eq!(lf.__spills(), 0, "one graph row per compact entry");
+
   compact_parse_allocations();
   workspace_hydration_allocation_scaling();
 }

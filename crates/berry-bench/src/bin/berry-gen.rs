@@ -4,14 +4,17 @@
 //! cargo run --release -p berry-bench --bin berry-gen            # ~24 MB default
 //! cargo run --release -p berry-bench --bin berry-gen -- --size 1MB --output /tmp/small.lock
 //! cargo run --release -p berry-bench --bin berry-gen -- --entries 500
+//! cargo run --release -p berry-bench --bin berry-gen -- --compact-sparse --entries 27000 --output /tmp/compact.lock
 //! ```
 
-use berry_bench::synth::{Profile, Target, generate, parse_size};
+use berry_bench::synth::{Format, Profile, Target, generate_with_format, parse_size};
 use clap::Parser;
 use std::path::PathBuf;
 
 /// Default location (relative to the workspace root) of the large fixture.
 pub const DEFAULT_OUTPUT: &str = "target/bench-fixtures/large-24mb.yarn.lock";
+/// Separate compact fixture, leaving the standard baseline untouched.
+pub const DEFAULT_COMPACT_OUTPUT: &str = "target/bench-fixtures/compact-sparse-27k.yarn.lock";
 
 #[derive(Parser, Debug)]
 #[command(name = "berry-gen")]
@@ -19,7 +22,7 @@ pub const DEFAULT_OUTPUT: &str = "target/bench-fixtures/large-24mb.yarn.lock";
   about = "Generate a deterministic synthetic yarn berry v8 lockfile (large-monorepo profile)"
 )]
 struct Args {
-  /// Approximate output size, e.g. 24MB, 512KiB (default 24MB when --entries is not given)
+  /// Approximate output size, e.g. 24MB, 512KiB (default 24MB in standard mode)
   #[arg(long, conflicts_with = "entries")]
   size: Option<String>,
 
@@ -27,11 +30,15 @@ struct Args {
   #[arg(long)]
   entries: Option<usize>,
 
+  /// Emit a compact instance-graph lockfile with sparse workspace edges
+  #[arg(long)]
+  compact_sparse: bool,
+
   /// RNG seed; the same seed and size always produce the same bytes
   #[arg(long, default_value_t = 0x00BE_FF11)]
   seed: u64,
 
-  /// Output path (default: `<workspace>/target/bench-fixtures/large-24mb.yarn.lock`)
+  /// Output path (default: separate standard/compact files under target/bench-fixtures)
   #[arg(short, long)]
   output: Option<PathBuf>,
 }
@@ -45,6 +52,7 @@ fn main() {
       eprintln!("berry-gen: {e}");
       std::process::exit(2);
     })),
+    (None, None) if args.compact_sparse => Target::Entries(27_000),
     (None, None) => Target::Bytes(24_000_000),
   };
 
@@ -53,10 +61,19 @@ fn main() {
       .parent()
       .and_then(|p| p.parent())
       .expect("workspace root")
-      .join(DEFAULT_OUTPUT)
+      .join(if args.compact_sparse {
+        DEFAULT_COMPACT_OUTPUT
+      } else {
+        DEFAULT_OUTPUT
+      })
   });
 
-  let (text, summary) = generate(args.seed, target, &Profile::default());
+  let format = if args.compact_sparse {
+    Format::CompactSparse
+  } else {
+    Format::Standard
+  };
+  let (text, summary) = generate_with_format(args.seed, target, &Profile::default(), format);
 
   if let Some(parent) = output.parent() {
     std::fs::create_dir_all(parent).expect("create output directory");

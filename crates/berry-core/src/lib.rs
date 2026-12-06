@@ -169,11 +169,21 @@ pub fn __validate_utf8(src: &[u8], piece: usize) -> Result<&str, Error> {
 /// be identical to [`parse`].
 #[doc(hidden)]
 pub fn __parse_chunked(src: &str, chunk_target: usize) -> Result<Lockfile<'_>, Error> {
+  __parse_chunked_with(src, chunk_target, ParseOptions::standard())
+}
+
+/// Test hook for option-aware chunk equivalence.
+#[doc(hidden)]
+pub fn __parse_chunked_with(
+  src: &str,
+  chunk_target: usize,
+  options: ParseOptions,
+) -> Result<Lockfile<'_>, Error> {
   Lockfile::parse(
     Source::Borrowed(src),
     &mut Buffers::new(),
     Plan::Target(chunk_target),
-    ParseOptions::standard(),
+    options,
   )
 }
 
@@ -189,10 +199,21 @@ pub fn __parse_split<'a>(
   starts: &[usize],
   buffers: &mut Buffers,
 ) -> Result<Lockfile<'a>, Error> {
+  __parse_split_with(src, starts, buffers, ParseOptions::standard())
+}
+
+/// Test hook for option-aware splits at arbitrary byte offsets.
+#[doc(hidden)]
+pub fn __parse_split_with<'a>(
+  src: &'a str,
+  starts: &[usize],
+  buffers: &mut Buffers,
+  options: ParseOptions,
+) -> Result<Lockfile<'a>, Error> {
   Lockfile::parse(
     Source::Borrowed(src),
     buffers,
     Plan::Starts(starts),
-    ParseOptions::standard(),
+    options,
   )
 }
