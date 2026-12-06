@@ -75,7 +75,7 @@ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
 name = "berry"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
  "memchr",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "berry-bench"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "berry",
  "berry-test",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "berry-bench-bin"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "berry",
  "berry-test",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "berry-compare-bin"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "berry",
  "berry-test",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "berry-dump-bin"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "berry",
  "berry-test",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "berry-test"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "berry",
  "rayon",
