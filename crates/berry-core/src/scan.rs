@@ -7,6 +7,7 @@
 //! scan cleanly ([`Outcome::Stopped`]).
 
 mod preamble;
+mod simd;
 
 pub use preamble::{Preamble, preamble};
 
@@ -16,7 +17,7 @@ use crate::record::{
   NameRange, PackedMeta, RowRange, Span, VirtualRec,
 };
 use crate::table::{Index, Table};
-use memchr::memchr;
+use simd::{DefaultMask, Mask64, PairWindow, find, line_end};
 
 /// How the entry loop over one chunk ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,44 +42,28 @@ pub fn scan_range(
   ix: &mut Index<'_>,
   graph_enabled: bool,
 ) -> Outcome {
-  let b = src.as_bytes();
+  scan_loop::<DefaultMask>(src.as_bytes(), start, stop, ix, graph_enabled)
+}
+
+/// Generic entry-scanning loop parameterized over the 64-byte structural classifier.
+#[inline]
+fn scan_loop<M: Mask64>(
+  b: &[u8],
+  start: ByteOffset,
+  stop: ByteOffset,
+  ix: &mut Index<'_>,
+  graph_enabled: bool,
+) -> Outcome {
   let mut pos = start.as_usize();
   let stop = stop.as_usize();
+  let mut win = PairWindow::<M>::new();
   while pos < stop {
-    match entry(b, pos, ix, graph_enabled) {
+    match entry(b, pos, ix, graph_enabled, &mut win) {
       Ok(next) => pos = next,
       Err(end) => return end,
     }
   }
   Outcome::Reached(ByteOffset::from_usize(pos))
-}
-
-/// Find `needle` in `b`, checking up to 32 leading bytes with SWAR before
-/// delegating longer tails to `memchr`.
-#[inline]
-fn find(needle: u8, b: &[u8]) -> Option<usize> {
-  const ONES: u64 = u64::from_ne_bytes([1; 8]);
-  const HIGH: u64 = ONES << 7;
-  let mut s = 0;
-  while s < 32
-    && let Some(word) = b.get(s..).and_then(<[u8]>::first_chunk)
-  {
-    let x = u64::from_le_bytes(*word) ^ (ONES * u64::from(needle));
-    let zero = x.wrapping_sub(ONES) & !x & HIGH;
-    if zero != 0 {
-      return Some(s + (zero.trailing_zeros() / 8) as usize);
-    }
-    s += 8;
-  }
-  memchr(needle, b.get(s..)?).map(|i| s + i)
-}
-
-/// Return the offset of the `\n` ending the line at `p`, or `b.len()` at EOF.
-#[inline]
-fn line_end(b: &[u8], p: usize) -> usize {
-  b.get(p..)
-    .and_then(|rest| find(b'\n', rest))
-    .map_or(b.len(), |i| p + i)
 }
 
 /// Return `true` when `b[p..]` begins with `prefix`.
@@ -94,8 +79,33 @@ fn next_line(b: &[u8], le: usize) -> usize {
 }
 
 /// Return a [`Span`] for `b[s..e]` with surrounding `"` bytes stripped.
+///
+/// Handles the single-quote or unquoted fast path branchlessly and delegates
+/// multi-quote edge cases to [`unquote_many`].
 #[inline]
-fn unquote(b: &[u8], mut s: usize, mut e: usize) -> Span {
+fn unquote(b: &[u8], s: usize, e: usize) -> Span {
+  let slice = &b[s..e];
+  if slice.len() >= 2 {
+    let lead = usize::from(slice[0] == b'"');
+    let trail = usize::from(slice[slice.len() - 1] == b'"');
+    let (ns, ne) = (s + lead, e - trail);
+    if ns < ne {
+      if b[ns] == b'"' || b[ne - 1] == b'"' {
+        return unquote_many(b, s, e);
+      }
+      return Span::new(ns, ne);
+    }
+    return Span::new(e, e);
+  }
+  if slice == b"\"" {
+    return Span::new(e, e);
+  }
+  Span::new(s, e)
+}
+
+/// Cold fallback stripping arbitrary runs of leading and trailing `"` bytes.
+#[cold]
+fn unquote_many(b: &[u8], mut s: usize, mut e: usize) -> Span {
   while s < e && b[s] == b'"' {
     s += 1;
   }
@@ -135,29 +145,31 @@ impl Key {
   }
 }
 
-/// Identify the two-space indented property key at `k0` and return its `:` offset.
+/// Identify the two-space indented property key at `k0` and return its `:` offset
+/// using a single byte-discriminated `starts_with` comparison.
 #[inline]
 fn known_key(b: &[u8], k0: usize) -> Option<(Key, usize)> {
   let rest = b.get(k0..)?;
-  let is = |name: &[u8]| rest.starts_with(name) && rest.get(name.len()) == Some(&b':');
-  let (name, key): (&[u8], Key) = match *rest.first()? {
-    b'v' if is(b"version") => (b"version", Key::Version),
-    b'v' => (b"virtuals", Key::Virtuals),
-    b'r' => (b"resolution", Key::Resolution),
-    b'c' if rest.get(1) == Some(&b'h') => (b"checksum", Key::Checksum),
-    b'c' => (b"conditions", Key::Conditions),
-    b'l' if rest.get(1) == Some(&b'a') => (b"languageName", Key::LanguageName),
-    b'l' => (b"linkType", Key::LinkType),
-    b'd' if is(b"dependencies") => (b"dependencies", Key::Dependencies),
-    b'd' if is(b"dependencyOverrides") => (b"dependencyOverrides", Key::DependencyOverrides),
-    b'd' => (b"dependenciesMeta", Key::DependenciesMeta),
-    b'p' if is(b"peerDependencies") => (b"peerDependencies", Key::PeerDependencies),
-    b'p' => (b"peerDependenciesMeta", Key::PeerDependenciesMeta),
-    b'b' => (b"bin", Key::Bin),
-    b'o' => (b"originalDescriptors", Key::OriginalDescriptors),
+  let (lit, key): (&[u8], Key) = match *rest.first()? {
+    b'v' if rest.get(1) == Some(&b'e') => (b"version:", Key::Version),
+    b'v' => (b"virtuals:", Key::Virtuals),
+    b'r' => (b"resolution:", Key::Resolution),
+    b'c' if rest.get(1) == Some(&b'h') => (b"checksum:", Key::Checksum),
+    b'c' => (b"conditions:", Key::Conditions),
+    b'l' if rest.get(1) == Some(&b'a') => (b"languageName:", Key::LanguageName),
+    b'l' => (b"linkType:", Key::LinkType),
+    b'd' => match rest.get(12) {
+      Some(b':') => (b"dependencies:", Key::Dependencies),
+      Some(b'M') => (b"dependenciesMeta:", Key::DependenciesMeta),
+      _ => (b"dependencyOverrides:", Key::DependencyOverrides),
+    },
+    b'p' if rest.get(16) == Some(&b':') => (b"peerDependencies:", Key::PeerDependencies),
+    b'p' => (b"peerDependenciesMeta:", Key::PeerDependenciesMeta),
+    b'b' => (b"bin:", Key::Bin),
+    b'o' => (b"originalDescriptors:", Key::OriginalDescriptors),
     _ => return None,
   };
-  is(name).then_some((key, k0 + name.len()))
+  rest.starts_with(lit).then_some((key, k0 + lit.len() - 1))
 }
 
 /// In-progress scalar fields accumulated while scanning a single entry.
@@ -171,9 +183,16 @@ struct EntryScalars {
 ///
 /// On `Err`, any side-table rows written while inspecting this entry remain
 /// unreferenced because no [`EntryRec`] is pushed.
-fn entry(b: &[u8], pos: usize, ix: &mut Index<'_>, graph_enabled: bool) -> Result<usize, Outcome> {
+#[inline]
+fn entry<M: Mask64>(
+  b: &[u8],
+  pos: usize,
+  ix: &mut Index<'_>,
+  graph_enabled: bool,
+  win: &mut PairWindow<M>,
+) -> Result<usize, Outcome> {
   let stop = || Outcome::Stopped(ByteOffset::from_usize(pos));
-  let (list, list_end, mut p) = key_line(b, pos).ok_or_else(stop)?;
+  let (list, list_end, mut p) = key_line(b, pos, win).ok_or_else(stop)?;
   let mut scalars = EntryScalars {
     rec: EntryRec::empty(),
     conditions: Span::NONE,
@@ -191,10 +210,7 @@ fn entry(b: &[u8], pos: usize, ix: &mut Index<'_>, graph_enabled: bool) -> Resul
   ];
   let (odescs_start, virts_start) = (ix.odescs.len(), ix.virts.len());
   descriptors(b, list, list_end, &mut ix.descs).ok_or_else(stop)?;
-  while b.get(p) == Some(&b' ') {
-    if b.get(p + 1) != Some(&b' ') {
-      return Err(stop());
-    }
+  while b.get(p..p + 2) == Some(b"  ") {
     let k0 = p + 2;
     let fail = |kind| Outcome::Failed(Error::new(kind, k0));
     let (key, colon) = known_key(b, k0).ok_or_else(|| fail(ErrorKind::UnknownProperty))?;
@@ -202,9 +218,9 @@ fn entry(b: &[u8], pos: usize, ix: &mut Index<'_>, graph_enabled: bool) -> Resul
       return Err(fail(ErrorKind::UnknownProperty));
     }
     let next = match (key, b.get(colon + 1)) {
-      (Key::Dependencies, Some(b'\n')) => pairs::<4>(b, colon + 2, &mut ix.deps),
-      (Key::PeerDependencies, Some(b'\n')) => pairs::<4>(b, colon + 2, &mut ix.peers),
-      (Key::Bin, Some(b'\n')) => pairs::<4>(b, colon + 2, &mut ix.bins),
+      (Key::Dependencies, Some(b'\n')) => pairs::<4, M>(b, colon + 2, &mut ix.deps, win),
+      (Key::PeerDependencies, Some(b'\n')) => pairs::<4, M>(b, colon + 2, &mut ix.peers, win),
+      (Key::Bin, Some(b'\n')) => pairs::<4, M>(b, colon + 2, &mut ix.bins, win),
       (Key::DependenciesMeta, Some(b'\n')) => meta(b, colon + 2, &mut ix.dmeta),
       (Key::PeerDependenciesMeta, Some(b'\n')) => meta(b, colon + 2, &mut ix.pmeta),
       (Key::OriginalDescriptors, Some(b'\n')) if graph_enabled => {
@@ -215,25 +231,28 @@ fn entry(b: &[u8], pos: usize, ix: &mut Index<'_>, graph_enabled: bool) -> Resul
       }
       (Key::DependencyOverrides, Some(b'\n')) if graph_enabled => {
         let start = ix.overrides.len();
-        let next = pairs::<4>(b, colon + 2, &mut ix.overrides);
+        let next = pairs::<4, M>(b, colon + 2, &mut ix.overrides, win);
         graph.overrides = RowRange::new(start, ix.overrides.len());
         has_graph = true;
         next
       }
       (Key::Virtuals, Some(b'\n')) if graph_enabled => {
-        let next = virtuals(b, colon + 2, &mut ix.overrides, &mut ix.virts);
+        let next = virtuals(b, colon + 2, &mut ix.overrides, &mut ix.virts, win);
         graph.virtuals = RowRange::new(virts_start, ix.virts.len());
         has_graph = true;
         next
       }
       (_, Some(b' ')) => {
-        let le = line_end(b, colon + 2);
+        let le = win.line_end(b, colon + 2);
         scalar_property(b, key, colon + 2..le, pos, k0, &mut scalars)?;
         Some(next_line(b, le))
       }
       _ => None,
     };
     p = next.ok_or_else(stop)?;
+  }
+  if b.get(p) == Some(&b' ') {
+    return Err(stop());
   }
   while b.get(p) == Some(&b'\n') {
     p += 1;
@@ -324,8 +343,13 @@ fn push_extras(
 
 /// Parse the descriptor list header at `pos` (`"a@1, b@2":`, `a@1:`, or
 /// wrapped `? "a@1, ..."\n:`) and return `(list_start, list_end, body_pos)`.
-fn key_line(b: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
-  let le = pos + find(b'\n', b.get(pos..)?)?;
+#[inline]
+fn key_line<M: Mask64>(
+  b: &[u8],
+  pos: usize,
+  win: &mut PairWindow<M>,
+) -> Option<(usize, usize, usize)> {
+  let le = win.next_newline(b, pos)?;
   match &b[pos..le] {
     [b'?', b' ', b'"', list @ .., b'"'] if at(b, le + 1, b":\n") => {
       Some((pos + 3, pos + 3 + list.len(), le + 3))
@@ -338,10 +362,11 @@ fn key_line(b: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
 
 /// Split comma-separated `name@range` items in `b[q..e]` at their first
 /// non-leading `@` (preserving scoped `@scope/name` prefixes).
+#[inline]
 fn descriptors(b: &[u8], mut q: usize, e: usize, out: &mut Table<'_, NameRange>) -> Option<()> {
   loop {
-    let end = memchr(b',', &b[q..e]).map_or(e, |i| q + i);
-    let at = q + 1 + memchr(b'@', b.get(q + 1..end)?)?;
+    let end = find(b',', &b[q..e]).map_or(e, |i| q + i);
+    let at = q + 1 + find(b'@', b.get(q + 1..end)?)?;
     let range = b[at + 1..end].trim_ascii_end();
     out.push(NameRange {
       name: Span::new(q, at),
@@ -357,22 +382,34 @@ fn descriptors(b: &[u8], mut q: usize, e: usize, out: &mut Table<'_, NameRange>)
   }
 }
 
-/// Scan `INDENT`-indented `name: value` lines into `out` and return the end offset.
-fn pairs<const INDENT: usize>(
+/// Return `true` when `b[p..]` begins with `INDENT` ASCII spaces (`4` or `6`).
+#[inline]
+fn has_indent<const INDENT: usize>(b: &[u8], p: usize) -> bool {
+  match INDENT {
+    4 => b.get(p..p + 4) == Some(b"    "),
+    6 => b.get(p..p + 6) == Some(b"      "),
+    _ => b
+      .get(p..p + INDENT)
+      .is_some_and(|indent| indent.iter().all(|&byte| byte == b' ')),
+  }
+}
+
+/// Scan `INDENT`-indented `name: value` lines into `out` using the chunk's
+/// 64-byte structural bitmask window and return the end offset.
+#[inline]
+fn pairs<const INDENT: usize, M: Mask64>(
   b: &[u8],
   mut p: usize,
   out: &mut Table<'_, NameRange>,
+  win: &mut PairWindow<M>,
 ) -> Option<usize> {
-  while b
-    .get(p..p + INDENT)
-    .is_some_and(|indent| indent.iter().all(|&byte| byte == b' '))
-  {
+  while has_indent::<INDENT>(b, p) {
     let s = p + INDENT;
-    let colon = s + find(b':', &b[s..])?;
+    let colon = win.next_colon(b, s)?;
     if b.get(colon + 1) != Some(&b' ') {
       return None;
     }
-    let le = line_end(b, colon + 2);
+    let le = win.line_end(b, colon + 2);
     out.push(NameRange {
       name: unquote(b, s, colon),
       range: unquote(b, colon + 2, le),
@@ -390,7 +427,7 @@ fn original_descriptors(b: &[u8], mut p: usize, out: &mut Table<'_, NameRange>) 
     let item = unquote(b, s, le);
     let q = item.start.as_usize();
     let end = item.end_usize();
-    let at = q + 1 + memchr(b'@', b.get(q + 1..end)?)?;
+    let at = q + 1 + find(b'@', b.get(q + 1..end)?)?;
     out.push(NameRange {
       name: Span::new(q, at),
       range: Span::new(at + 1, end),
@@ -401,18 +438,20 @@ fn original_descriptors(b: &[u8], mut p: usize, out: &mut Table<'_, NameRange>) 
 }
 
 /// Scan `    <id>:` virtual instance blocks and their six-space override pairs.
-fn virtuals(
+#[inline]
+fn virtuals<M: Mask64>(
   b: &[u8],
   mut p: usize,
   overrides: &mut Table<'_, NameRange>,
   out: &mut Table<'_, VirtualRec>,
+  win: &mut PairWindow<M>,
 ) -> Option<usize> {
   while at(b, p, b"    ") {
     if matches!(b.get(p + 4), Some(b' ' | b'\t')) {
       return None;
     }
     let s = p + 4;
-    let le = line_end(b, s);
+    let le = win.line_end(b, s);
     let colon = s + b.get(s..le)?.iter().rposition(|&byte| byte == b':')?;
     let name = unquote(b, s, colon);
     if name.len.is_empty() || b[name.start.as_usize()..name.end_usize()].starts_with(b"virtual:") {
@@ -422,7 +461,7 @@ fn virtuals(
     p = next_line(b, le);
     let start = overrides.len();
     if inline.is_empty() {
-      p = pairs::<6>(b, p, overrides)?;
+      p = pairs::<6, M>(b, p, overrides, win)?;
     } else if inline != b" {}" {
       return None;
     }
@@ -630,20 +669,54 @@ mod tests {
   }
 
   #[test]
-  fn find_matches_memchr() {
-    for len in 0..80 {
-      for at in 0..len {
-        for c in [b'\n', b':', 0, 0x8a, b'a'] {
-          let mut b = vec![b'x'; len];
-          b[at] = c;
-          if at + 3 < len {
-            b[at + 3] = b'\n';
-          }
-          for needle in *b"\n:" {
-            assert_eq!(find(needle, &b), memchr(needle, &b), "{len} {at} {c}");
-          }
+  fn unquote_matches_iterative_stripping_exhaustively() {
+    for len in 0..=6 {
+      for mask in 0..(1usize << len) {
+        let mut buf = vec![b'x'; 3];
+        for bit in 0..len {
+          buf.push(if (mask >> bit) & 1 == 1 { b'"' } else { b'a' });
         }
+        buf.extend_from_slice(b"xxx");
+        let (s, e) = (3, 3 + len);
+        assert_eq!(unquote(&buf, s, e), unquote_many(&buf, s, e), "{buf:?}");
       }
+    }
+  }
+
+  #[test]
+  fn known_key_recognizes_exact_keys_and_rejects_near_misses() {
+    let valid = [
+      ("version: 1", Key::Version, 7),
+      ("virtuals:\n", Key::Virtuals, 8),
+      ("resolution: x", Key::Resolution, 10),
+      ("checksum: x", Key::Checksum, 8),
+      ("conditions: x", Key::Conditions, 10),
+      ("languageName: node", Key::LanguageName, 12),
+      ("linkType: hard", Key::LinkType, 8),
+      ("dependencies:\n", Key::Dependencies, 12),
+      ("dependenciesMeta:\n", Key::DependenciesMeta, 16),
+      ("dependencyOverrides:\n", Key::DependencyOverrides, 19),
+      ("peerDependencies:\n", Key::PeerDependencies, 16),
+      ("peerDependenciesMeta:\n", Key::PeerDependenciesMeta, 20),
+      ("bin:\n", Key::Bin, 3),
+      ("originalDescriptors:\n", Key::OriginalDescriptors, 19),
+    ];
+    for (input, expected_key, expected_colon) in valid {
+      assert_eq!(
+        known_key(input.as_bytes(), 0),
+        Some((expected_key, expected_colon))
+      );
+    }
+    for bad in [
+      "",
+      "version",
+      "versions: 1",
+      "dependenciesX:\n",
+      "dependenciesMetaX:\n",
+      "peerDependenciesX:\n",
+      "bins:\n",
+    ] {
+      assert_eq!(known_key(bad.as_bytes(), 0), None, "{bad:?}");
     }
   }
 
