@@ -477,6 +477,28 @@ pub const fn wanted(bytes: usize, graph: bool) -> [usize; TABLES] {
   ]
 }
 
+impl Slabs {
+  /// Move a segment's initialized rows into owned storage before hydrating
+  /// workspace edges. The original slab windows remain untouched.
+  pub(crate) fn workspace_rows<'w>(
+    &self,
+    tabs: &'w mut SegTabs,
+  ) -> (&'w mut Vec<EntryRec>, &'w mut Vec<NameRange>) {
+    let epoch = tabs.epoch;
+    let entries = &mut tabs.entries;
+    if !entries.spilled {
+      entries.spill = self.entries.get(self.epoch, epoch, entries).to_vec();
+      entries.spilled = true;
+    }
+    let deps = &mut tabs.deps;
+    if !deps.spilled {
+      deps.spill = self.deps.get(self.epoch, epoch, deps).to_vec();
+      deps.spilled = true;
+    }
+    (&mut entries.spill, &mut deps.spill)
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

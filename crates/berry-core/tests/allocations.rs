@@ -9,6 +9,7 @@
 
 use berry::Buffers;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
@@ -213,6 +214,25 @@ fn compact_parse_allocations() {
   }
 }
 
+fn workspace_hydration_allocation_scaling() {
+  let src = HEAD.replace(
+    "  cacheKey: 10\n\n",
+    "  cacheKey: 10\n  instanceGraph: 1\n  compactLockfile: workspaceEdges\n\n",
+  ) + "\"app@workspace:packages/app\":\n  resolution: \"app@workspace:packages/app\"\n";
+  let rows: Vec<_> = (0..1000)
+    .map(|index| (format!("dep{index}"), "workspace:^"))
+    .collect();
+  let provider = BTreeMap::from([("packages/app", rows)]);
+  let lockfile = berry::ParseOptions::extended().parse(&src).unwrap();
+  let ((allocs, reallocs), hydrated) =
+    count(|| lockfile.with_workspace_edges_using(&provider).unwrap());
+  assert_eq!(hydrated.entry(0).unwrap().dependencies().len(), 1000);
+  assert!(
+    allocs + reallocs < 80,
+    "hydrating 1000 edges allocated {allocs} times and reallocated {reallocs} times"
+  );
+}
+
 #[test]
 fn allocation_counts() {
   let mut buffers = Buffers::new();
@@ -280,4 +300,5 @@ fn allocation_counts() {
   assert_eq!(lf.len(), 20);
   assert_eq!(lf.__spills(), 0, "one graph row per compact entry");
   compact_parse_allocations();
+  workspace_hydration_allocation_scaling();
 }

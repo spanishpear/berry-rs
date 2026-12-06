@@ -123,10 +123,10 @@ pub struct Lockfile<'a> {
   pub(crate) arena: String,
   pre: Preamble,
   /// The table buffers `segs` have their windows in.
-  slabs: Slabs,
+  pub(crate) slabs: Slabs,
   /// `segs[..used]` hold the entries, in order; the rest are spare storage.
-  segs: Vec<Segment>,
-  used: usize,
+  pub(crate) segs: Vec<Segment>,
+  pub(crate) used: usize,
   len: usize,
   entries_end: u32,
   rest_offset: u32,

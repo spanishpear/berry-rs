@@ -58,6 +58,7 @@ mod semver_range;
 mod table;
 mod utf8;
 mod view;
+mod workspace;
 
 #[doc(inline)]
 pub use error::{Error, ErrorKind};
@@ -83,6 +84,11 @@ pub use view::{
   DependencyMetaIter, DescriptorIter, Descriptors, EntryView, LastWins, LinkType,
   PeerDependenciesMeta, PeerDependencyMeta, PeerDependencyMetaIter,
 };
+#[cfg(feature = "workspace-manifests")]
+#[doc(inline)]
+pub use workspace::{FsWorkspaceManifests, WorkspaceManifestSource};
+#[doc(inline)]
+pub use workspace::{WorkspaceEdgeSink, WorkspaceEdgeSource, WorkspaceEdgesError};
 
 use lockfile::Source;
 use pipeline::Plan;

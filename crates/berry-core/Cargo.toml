@@ -9,9 +9,15 @@ repository.workspace  = true
 version               = "0.7.2"
 
 [dependencies]
-memchr   = { workspace = true }
-memmap2  = { workspace = true }
-rayon    = { workspace = true }
+memchr     = { workspace = true }
+memmap2    = { workspace = true }
+rayon      = { workspace = true }
+serde      = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["raw_value"] }
+
+[features]
+default             = []
+workspace-manifests = ["dep:serde", "dep:serde_json"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # mincore(2): is a mapped lockfile already in the page cache (parse_file)?
