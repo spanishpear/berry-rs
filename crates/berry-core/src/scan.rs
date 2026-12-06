@@ -31,18 +31,18 @@ pub enum Outcome {
   Failed(Error),
 }
 
-/// Scan the entries starting in `[start, stop)` of `src` into `ix`.
+/// Scan the entries starting in `[start, stop)` of `b` into `ix`.
 ///
 /// An entry whose header starts before `stop` is scanned to completion even
 /// when its body runs past `stop`.
 pub fn scan_range(
-  src: &str,
+  b: &[u8],
   start: ByteOffset,
   stop: ByteOffset,
   ix: &mut Index<'_>,
   graph_enabled: bool,
 ) -> Outcome {
-  scan_loop::<DefaultMask>(src.as_bytes(), start, stop, ix, graph_enabled)
+  scan_loop::<DefaultMask>(b, start, stop, ix, graph_enabled)
 }
 
 /// Generic entry-scanning loop parameterized over the 64-byte structural classifier.

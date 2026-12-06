@@ -194,6 +194,13 @@ impl Span {
     self.start.as_usize() + self.len.as_usize()
   }
 
+  /// Slice `[start..end)` from `bytes`.
+  #[inline]
+  #[must_use]
+  pub fn slice_bytes(self, bytes: &[u8]) -> &[u8] {
+    &bytes[self.start.as_usize()..self.end_usize()]
+  }
+
   /// Read a span guaranteed to lie within `src`.
   #[inline]
   #[must_use]

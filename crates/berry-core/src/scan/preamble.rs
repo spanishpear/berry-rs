@@ -17,17 +17,16 @@ pub struct Preamble {
   pub cache_key: Span,
   pub instance_graph: Option<InstanceGraphVersion>,
   pub compact: CompactFeatures,
-  /// Byte offset of the first entry in the lockfile body.
+  /// Byte offset of the first entry in the lockfile body (`b[body - 1] == b'\n'`).
   pub body: ByteOffset,
 }
 
-/// Parse the banner and `__metadata` block at the start of `src`.
+/// Parse the banner and `__metadata` block at the start of `b`.
 pub fn preamble(
-  src: &str,
+  b: &[u8],
   options: ParseOptions,
   require_standard_keys: bool,
 ) -> Result<Preamble, Error> {
-  let b = src.as_bytes();
   if b.len() > MAX_INPUT_LEN {
     return Err(Error::new(ErrorKind::InputTooLarge, 0));
   }
@@ -42,12 +41,12 @@ pub fn preamble(
   let (version_key, version) = metadata_value(b, &mut p).ok_or_else(bad)?;
   let (cache_key_key, cache_key) = metadata_value(b, &mut p).ok_or_else(bad)?;
   if require_standard_keys
-    && (version_key.get_src(src) != "version" || cache_key_key.get_src(src) != "cacheKey")
+    && (version_key.slice_bytes(b) != b"version" || cache_key_key.slice_bytes(b) != b"cacheKey")
   {
     return Err(bad());
   }
-  let (instance_graph, compact_header) = optional_metadata(src, b, &mut p, options)?;
-  let compact = resolve_compact(src, instance_graph, compact_header, options)?;
+  let (instance_graph, compact_header) = optional_metadata(b, &mut p, options)?;
+  let compact = resolve_compact(b, instance_graph, compact_header, options)?;
   while b.get(p) == Some(&b'\n') {
     p += 1;
   }
@@ -62,7 +61,6 @@ pub fn preamble(
 
 /// Scan optional indented `__metadata` lines after `version` and `cacheKey`.
 fn optional_metadata(
-  src: &str,
   b: &[u8],
   p: &mut usize,
   options: ParseOptions,
@@ -79,12 +77,12 @@ fn optional_metadata(
     let start = *p + 2;
     let (key, value) = metadata_value(b, p)
       .ok_or_else(|| Error::new(malformed_metadata_kind(b, start, options), start))?;
-    match key.get_src(src) {
-      "instanceGraph" if options.allows_instance_graph() => {
+    match key.slice_bytes(b) {
+      b"instanceGraph" if options.allows_instance_graph() => {
         if instance_graph.is_some() {
           return Err(Error::new(ErrorKind::InvalidMetadata, start));
         }
-        if value.get_src(src) != "1" {
+        if value.slice_bytes(b) != b"1" {
           return Err(Error::new(
             ErrorKind::UnsupportedInstanceGraph,
             value.start.as_usize(),
@@ -92,7 +90,7 @@ fn optional_metadata(
         }
         instance_graph = Some(InstanceGraphVersion::V1);
       }
-      "compactLockfile" if !options.allowed_compact().is_empty() => {
+      b"compactLockfile" if !options.allowed_compact().is_empty() => {
         if compact_header.replace(value).is_some() {
           return Err(Error::new(ErrorKind::InvalidMetadata, start));
         }
@@ -108,7 +106,7 @@ fn optional_metadata(
 
 /// Validate `compactLockfile` flags against `instanceGraph` and `options`.
 fn resolve_compact(
-  src: &str,
+  b: &[u8],
   instance_graph: Option<InstanceGraphVersion>,
   compact_header: Option<Span>,
   options: ParseOptions,
@@ -120,12 +118,14 @@ fn resolve_compact(
   if instance_graph.is_none() {
     return Err(Error::new(ErrorKind::CompactWithoutInstanceGraph, offset));
   }
-  let features = CompactFeatures::parse_header(value.get_src(src))
+  let header = std::str::from_utf8(value.slice_bytes(b))
+    .ok()
+    .and_then(CompactFeatures::parse_header)
     .ok_or_else(|| Error::new(ErrorKind::UnknownCompactOption, offset))?;
-  if !options.allowed_compact().contains(features) {
+  if !options.allowed_compact().contains(header) {
     return Err(Error::new(ErrorKind::UnknownCompactOption, offset));
   }
-  Ok(features)
+  Ok(header)
 }
 
 /// Distinguish an unknown metadata key from a malformed known key or truncated line.

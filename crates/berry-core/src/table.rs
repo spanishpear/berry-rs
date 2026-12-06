@@ -581,7 +581,7 @@ mod tests {
     let wins = slabs.wins_for(tabs);
     let mut index = tabs.open(wins);
     assert_eq!(
-      crate::scan::scan_range(src, ByteOffset::ZERO, end, &mut index, false),
+      crate::scan::scan_range(src.as_bytes(), ByteOffset::ZERO, end, &mut index, false),
       crate::scan::Outcome::Reached(end)
     );
   }

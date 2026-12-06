@@ -26,6 +26,8 @@ pub struct Segment {
   pub start: ByteOffset,
   pub stop: ByteOffset,
   pub outcome: Outcome,
+  /// Earliest invalid UTF-8 byte offset within `[start, stop)` during fused byte scans.
+  pub(crate) utf8_err: Option<ByteOffset>,
 }
 
 impl Segment {
@@ -44,6 +46,7 @@ impl Default for Segment {
       start: ByteOffset::ZERO,
       stop: ByteOffset::ZERO,
       outcome: Outcome::Reached(ByteOffset::ZERO),
+      utf8_err: None,
     }
   }
 }
@@ -61,6 +64,7 @@ pub enum Plan<'p> {
 }
 
 /// Summary of a completed parallel lockfile scan across `segs[..used]`.
+#[derive(Clone, Copy)]
 pub struct Run {
   pub pre: Preamble,
   /// `segs[..used]` hold the populated segments in file order.
@@ -70,7 +74,7 @@ pub struct Run {
   pub rest_offset: ByteOffset,
 }
 
-/// Parse `src` into `slabs` and `segs`, reusing their storage.
+/// Parse validated UTF-8 `src` into `slabs` and `segs`, reusing their storage.
 pub fn run(
   src: &str,
   slabs: &mut Slabs,
@@ -78,26 +82,62 @@ pub fn run(
   plan: Plan<'_>,
   options: ParseOptions,
 ) -> Result<Run, Error> {
-  if src.len() > MAX_INPUT_LEN {
+  run_bytes(src.as_bytes(), slabs, segs, plan, options, false)
+}
+
+/// Parse `b` into `slabs` and `segs`, optionally fusing per-chunk UTF-8
+/// validation into each worker's chunk scan while the slice is hot in L1/L2 cache.
+///
+/// When `check_utf8` is `true`, `plan` must split exclusively after `'\n'`
+/// ([`Plan::Auto`] or [`Plan::Target`]); returning `Ok` guarantees that every
+/// byte in `b` was validated as UTF-8, and any invalid UTF-8 anywhere in `b`
+/// takes precedence over parse errors at the exact `std::str::from_utf8` offset.
+pub fn run_bytes(
+  b: &[u8],
+  slabs: &mut Slabs,
+  segs: &mut Vec<Segment>,
+  plan: Plan<'_>,
+  options: ParseOptions,
+  check_utf8: bool,
+) -> Result<Run, Error> {
+  if b.len() > MAX_INPUT_LEN {
     return Err(Error::new(ErrorKind::InputTooLarge, 0));
   }
-  let pre = scan::preamble(src, options, false)?;
+  let pre = match scan::preamble(b, options, false) {
+    Ok(pre) => {
+      if check_utf8 && let Some(at) = crate::utf8::first_invalid_in_chunk(&b[..pre.body.as_usize()])
+      {
+        return Err(crate::utf8::invalid_utf8(at));
+      }
+      pre
+    }
+    Err(err) => {
+      if check_utf8 {
+        crate::utf8::validate(b)?;
+      }
+      return Err(err);
+    }
+  };
+  debug_assert!(!check_utf8 || matches!(plan, Plan::Auto | Plan::Target(_)));
   let graph = pre.instance_graph.is_some();
-  let n = plan_chunks(src, pre.body.as_usize(), plan, segs);
+  let n = plan_chunks(b, pre.body.as_usize(), plan, segs);
   let segs = &mut segs[..n];
   place_tables(slabs, segs, graph);
-  scan(src, segs, slabs.wins(), graph);
-  let (used, len, entries_end) = stitch(src, slabs, segs, graph)?;
-  let tail = src
+  scan(b, segs, slabs.wins(), graph, check_utf8);
+  if check_utf8 && let Some(at) = segs.iter().find_map(|seg| seg.utf8_err) {
+    return Err(crate::utf8::invalid_utf8(at.as_usize()));
+  }
+  let (used, len, entries_end) = stitch(b, slabs, segs, graph)?;
+  let tail = b
     .get(entries_end.as_usize()..)
-    .unwrap_or("")
+    .unwrap_or(&[])
     .trim_ascii_start();
   Ok(Run {
     pre,
     used,
     len,
     entries_end,
-    rest_offset: ByteOffset::from_usize(src.len() - tail.len()),
+    rest_offset: ByteOffset::from_usize(b.len() - tail.len()),
   })
 }
 
@@ -110,15 +150,14 @@ pub fn auto_chunks() -> usize {
   }
 }
 
-/// Write the chunks of `src[body..]` into `segs[..n]` and return `n >= 1`.
-/// Each stop is the next start; the last is `src.len()`.
-fn plan_chunks(src: &str, body: usize, plan: Plan<'_>, segs: &mut Vec<Segment>) -> usize {
-  let b = src.as_bytes();
+/// Write the chunks of `b[body..]` into `segs[..n]` and return `n >= 1`.
+/// Each stop is the next start; the last is `b.len()`.
+fn plan_chunks(b: &[u8], body: usize, plan: Plan<'_>, segs: &mut Vec<Segment>) -> usize {
   let target = match plan {
     Plan::Auto => {
       let chunks = auto_chunks();
       segs.reserve(chunks.saturating_sub(segs.len()));
-      (src.len() - body).div_ceil(chunks).max(1)
+      (b.len() - body).div_ceil(chunks).max(1)
     }
     Plan::Target(target) => target.max(1),
     Plan::Starts(_) => 0,
@@ -129,6 +168,7 @@ fn plan_chunks(src: &str, body: usize, plan: Plan<'_>, segs: &mut Vec<Segment>) 
       segs.push(Segment::default());
     }
     segs[n].start = ByteOffset::from_usize(start);
+    segs[n].utf8_err = None;
     n += 1;
   };
   put(segs, body);
@@ -144,17 +184,17 @@ fn plan_chunks(src: &str, body: usize, plan: Plan<'_>, segs: &mut Vec<Segment>) 
       let mut last = body;
       for &s in starts {
         let mut s = s;
-        while s < src.len() && !src.is_char_boundary(s) {
+        while s < b.len() && (b[s] & 0xC0) == 0x80 {
           s += 1;
         }
-        if s > last && s < src.len() {
+        if s > last && s < b.len() {
           put(segs, s);
           last = s;
         }
       }
     }
   }
-  let end = ByteOffset::from_usize(src.len());
+  let end = ByteOffset::from_usize(b.len());
   for i in 0..n {
     segs[i].stop = if i + 1 < n { segs[i + 1].start } else { end };
   }
@@ -196,27 +236,40 @@ fn place_tables(slabs: &mut Slabs, segs: &mut [Segment], graph: bool) {
 }
 
 /// Scan each chunk into its own windows, in parallel if there are several.
-fn scan(src: &str, segs: &mut [Segment], wins: Wins<'_>, graph: bool) {
+fn scan(b: &[u8], segs: &mut [Segment], wins: Wins<'_>, graph: bool, check_utf8: bool) {
   match segs {
     [] => {}
-    [seg] => scan_chunk(src, seg, wins, graph),
+    [seg] => scan_chunk(b, seg, wins, graph, check_utf8),
     _ => {
-      let (a, b) = segs.split_at_mut(segs.len() / 2);
-      let (wa, wb) = wins.split_at(&b[0].tabs);
-      rayon::join(|| scan(src, a, wa, graph), || scan(src, b, wb, graph));
+      let (left, right) = segs.split_at_mut(segs.len() / 2);
+      let (wa, wb) = wins.split_at(&right[0].tabs);
+      rayon::join(
+        || scan(b, left, wa, graph, check_utf8),
+        || scan(b, right, wb, graph, check_utf8),
+      );
     }
   }
 }
 
-fn scan_chunk(src: &str, seg: &mut Segment, wins: Wins<'_>, graph: bool) {
+/// Validate `seg` as UTF-8 when `check_utf8` is enabled, then immediately scan
+/// its entries while `[seg.start..seg.stop)` is resident in L1/L2 cache.
+fn scan_chunk(b: &[u8], seg: &mut Segment, wins: Wins<'_>, graph: bool, check_utf8: bool) {
+  if check_utf8 {
+    let chunk = &b[seg.start.as_usize()..seg.stop.as_usize()];
+    if let Some(rel) = crate::utf8::first_invalid_in_chunk(chunk) {
+      seg.utf8_err = Some(ByteOffset::from_usize(seg.start.as_usize() + rel));
+      return;
+    }
+  }
+  seg.utf8_err = None;
   let mut ix = seg.tabs.open(wins);
-  seg.outcome = scan_range(src, seg.start, seg.stop, &mut ix, graph);
+  seg.outcome = scan_range(b, seg.start, seg.stop, &mut ix, graph);
 }
 
 /// Walk the chunks with the sequential cursor (see the module docs).
 /// Returns `(used segments, entries, entries_end)`.
 fn stitch(
-  src: &str,
+  b: &[u8],
   slabs: &mut Slabs,
   segs: &mut [Segment],
   graph: bool,
@@ -231,7 +284,7 @@ fn stitch(
         seg.derived = ArenaLen::ZERO;
         continue;
       }
-      repair(src, slabs, seg, cursor, graph);
+      repair(b, slabs, seg, cursor, graph);
     }
     len += slabs.entries(&seg.tabs).len();
     match seg.outcome {
@@ -246,11 +299,11 @@ fn stitch(
 /// Scan the chunk again from `cursor`, which is inside it.
 #[cold]
 #[inline(never)]
-fn repair(src: &str, slabs: &mut Slabs, seg: &mut Segment, cursor: ByteOffset, graph: bool) {
+fn repair(b: &[u8], slabs: &mut Slabs, seg: &mut Segment, cursor: ByteOffset, graph: bool) {
   seg.start = cursor;
   seg.derived = ArenaLen::ZERO;
   let wins = slabs.wins_for(&seg.tabs);
-  scan_chunk(src, seg, wins, graph);
+  scan_chunk(b, seg, wins, graph, false);
 }
 
 #[cfg(test)]
@@ -286,7 +339,7 @@ mod tests {
 
   fn plan(src: &str, body: usize, p: Plan<'_>) -> Vec<(usize, usize)> {
     let mut segs = Vec::new();
-    let n = plan_chunks(src, body, p, &mut segs);
+    let n = plan_chunks(src.as_bytes(), body, p, &mut segs);
     segs[..n]
       .iter()
       .map(|s| (s.start.as_usize(), s.stop.as_usize()))
@@ -410,8 +463,14 @@ mod tests {
   fn plans_reuse_segments() {
     let src = "a:\n  x: 1\n\nb:\n  x: 1\n\nc:\n  x: 1\n";
     let mut segs = Vec::new();
-    assert_eq!(plan_chunks(src, 0, Plan::Target(1), &mut segs), 3);
-    assert_eq!(plan_chunks(src, 0, Plan::Target(usize::MAX), &mut segs), 1);
+    assert_eq!(
+      plan_chunks(src.as_bytes(), 0, Plan::Target(1), &mut segs),
+      3
+    );
+    assert_eq!(
+      plan_chunks(src.as_bytes(), 0, Plan::Target(usize::MAX), &mut segs),
+      1
+    );
     assert_eq!(segs.len(), 3);
     assert_eq!(
       (segs[0].start, segs[0].stop),

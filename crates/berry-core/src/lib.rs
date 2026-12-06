@@ -101,6 +101,8 @@ use pipeline::Plan;
 
 /// Parse a lockfile.
 ///
+/// # Errors
+///
 /// Errors only for a missing/invalid header or `__metadata` block, an unknown
 /// package property, an invalid `linkType`, or an input of 4 GiB or more;
 /// any other text that is not an entry ends the parse (see
@@ -111,20 +113,33 @@ pub fn parse(src: &str) -> Result<Lockfile<'_>, Error> {
 
 /// [`parse`] reusing the storage in `buffers` (taken out of it; get it back
 /// with [`Lockfile::into_buffers`]). On error the storage stays in `buffers`.
+///
+/// # Errors
+///
+/// Returns an [`Error`] under the same conditions as [`parse`].
 pub fn parse_with<'a>(src: &'a str, buffers: &mut Buffers) -> Result<Lockfile<'a>, Error> {
   ParseOptions::standard().parse_with(src, buffers)
 }
 
 /// [`parse`] for input given as bytes, e.g. a file read with `std::fs::read`.
 ///
-/// The bytes are validated as UTF-8 first (in parallel, like the parse), then
-/// parsed. Invalid UTF-8 is [`ErrorKind::InvalidUtf8`] at the length of the
-/// longest valid prefix.
+/// UTF-8 validation is fused per chunk with parallel entry scanning so the
+/// input is traversed once in L1/L2 cache while preserving exact UTF-8 error
+/// precedence.
+///
+/// # Errors
+///
+/// Invalid UTF-8 returns [`ErrorKind::InvalidUtf8`] at the length of the
+/// longest valid prefix; otherwise returns any parse [`Error`] from [`parse`].
 pub fn parse_bytes(src: &[u8]) -> Result<Lockfile<'_>, Error> {
   ParseOptions::standard().parse_bytes(src)
 }
 
 /// [`parse_bytes`] reusing the storage in `buffers` (see [`parse_with`]).
+///
+/// # Errors
+///
+/// Returns an [`Error`] under the same conditions as [`parse_bytes`].
 pub fn parse_bytes_with<'a>(src: &'a [u8], buffers: &mut Buffers) -> Result<Lockfile<'a>, Error> {
   ParseOptions::standard().parse_bytes_with(src, buffers)
 }
@@ -133,10 +148,14 @@ pub fn parse_bytes_with<'a>(src: &'a [u8], buffers: &mut Buffers) -> Result<Lock
 ///
 /// The returned [`Lockfile`] owns the text, so it is `'static`: it can
 /// outlive `path` and be sent to another thread. Non-empty regular files are
-/// memory-mapped read-only and validated as UTF-8 in parallel; empty files,
-/// non-regular files (pipes, devices), and files that cannot be mapped are
-/// read with `read(2)`. Errors carry the path and, for parse errors, the
-/// line and column (`path:line:column: message`).
+/// memory-mapped read-only and validated as UTF-8 fused with parallel chunk
+/// scanning; empty files, non-regular files (pipes, devices), and files that
+/// cannot be mapped are read with `read(2)`.
+///
+/// # Errors
+///
+/// Returns [`FileError::Io`] on filesystem failure or [`FileError::Parse`] on
+/// UTF-8 or lockfile validation failure (`path:line:column: message`).
 ///
 /// # Concurrent modification
 ///
@@ -156,6 +175,10 @@ pub fn parse_file(path: impl AsRef<std::path::Path>) -> Result<Lockfile<'static>
 
 /// [`parse_file`] reusing the storage in `buffers`: the span tables and, for
 /// files that are read rather than mapped, the read buffer.
+///
+/// # Errors
+///
+/// Returns a [`FileError`] under the same conditions as [`parse_file`].
 pub fn parse_file_with(
   path: impl AsRef<std::path::Path>,
   buffers: &mut Buffers,
