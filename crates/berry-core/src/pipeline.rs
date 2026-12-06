@@ -98,17 +98,9 @@ pub fn run(
   })
 }
 
-/// Bodies smaller than this are parsed on the calling thread. Starting the
-/// rayon pool costs about 1.5 ms, as much as parsing this much text alone.
-pub const PARALLEL_MIN: usize = 2_500_000;
-
-/// One chunk below [`PARALLEL_MIN`] or on a one-thread pool, otherwise two
-/// per thread. The size is checked first: `rayon::current_num_threads`
-/// starts the global pool.
-pub fn auto_chunks(body: usize) -> usize {
-  if body < PARALLEL_MIN {
-    return 1;
-  }
+/// Target chunk count for the current rayon pool: one on a one-thread pool,
+/// otherwise two per thread.
+pub fn auto_chunks() -> usize {
   match rayon::current_num_threads() {
     1 => 1,
     threads => 2 * threads,
@@ -121,9 +113,9 @@ fn plan_chunks(src: &str, body: usize, plan: Plan<'_>, segs: &mut Vec<Segment>) 
   let b = src.as_bytes();
   let target = match plan {
     Plan::Auto => {
-      let chunks = auto_chunks(src.len() - body);
+      let chunks = auto_chunks();
       segs.reserve(chunks.saturating_sub(segs.len()));
-      (src.len() - body).div_ceil(chunks)
+      (src.len() - body).div_ceil(chunks).max(1)
     }
     Plan::Target(target) => target.max(1),
     Plan::Starts(_) => 0,
@@ -302,7 +294,12 @@ mod tests {
   fn chunk_plans_cover_the_body_in_order() {
     let src = "head\n\na:\n  x: 1\n\nb:\n  x: 1\n\n\u{e9}c:\n  x: 1\n";
     let body = 6;
-    assert_eq!(plan(src, body, Plan::Auto), [(6, len32(src.len()))]);
+    let auto = plan(src, body, Plan::Auto);
+    assert_eq!(auto[0].0, 6);
+    assert_eq!(auto.last().unwrap().1 as usize, src.len());
+    for w in auto.windows(2) {
+      assert!(w[0].0 < w[1].0 && w[0].1 == w[1].0, "auto: {auto:?}");
+    }
     for target in [0, 1, 2, 7, 64, 1 << 20, usize::MAX] {
       let p = plan(src, body, Plan::Target(target));
       assert_eq!(p[0].0, 6);
@@ -388,19 +385,16 @@ mod tests {
   }
 
   #[test]
-  fn chunk_counts_follow_the_size_rules() {
+  fn chunk_counts_follow_the_pool_size() {
     let pool = |n| {
       rayon::ThreadPoolBuilder::new()
         .num_threads(n)
         .build()
         .unwrap()
     };
-    pool(8).install(|| {
-      assert_eq!(auto_chunks(PARALLEL_MIN - 1), 1);
-      assert_eq!(auto_chunks(PARALLEL_MIN), 16);
-    });
-    pool(32).install(|| assert_eq!(auto_chunks(24_000_000), 64));
-    pool(1).install(|| assert_eq!(auto_chunks(24_000_000), 1));
+    pool(8).install(|| assert_eq!(auto_chunks(), 16));
+    pool(32).install(|| assert_eq!(auto_chunks(), 64));
+    pool(1).install(|| assert_eq!(auto_chunks(), 1));
   }
 
   #[test]
@@ -408,7 +402,7 @@ mod tests {
     let src = "a:\n  x: 1\n\nb:\n  x: 1\n\nc:\n  x: 1\n";
     let mut segs = Vec::new();
     assert_eq!(plan_chunks(src, 0, Plan::Target(1), &mut segs), 3);
-    assert_eq!(plan_chunks(src, 0, Plan::Auto, &mut segs), 1);
+    assert_eq!(plan_chunks(src, 0, Plan::Target(usize::MAX), &mut segs), 1);
     assert_eq!(segs.len(), 3);
     assert_eq!((segs[0].start, segs[0].stop), (0, len32(src.len())));
   }

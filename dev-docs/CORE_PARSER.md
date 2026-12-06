@@ -9,7 +9,7 @@ handful of buffers and accessors are borrowed views.
 ```
 crates/berry-core/src/
 ├── lib.rs           # crate-root API: parse(_with), parse_bytes(_with), parse_file(_with), re-exports
-├── file.rs          # (private) parse_file: mmap (>= 256 KiB) or read(2), FileError
+├── file.rs          # (private) parse_file: mmap (non-empty regular files) or read(2) fallback, FileError
 ├── lockfile.rs      # (private) owning Lockfile<'a>, Buffers, Entries iterator, Metadata
 ├── view.rs          # (private) EntryView, list views (Descriptors, Dependencies, Bins, ...), LinkType, DependencyMeta
 ├── pipeline.rs      # (private) chunk plan, parallel chunk scans (rayon), stitch
@@ -37,13 +37,13 @@ crates/berry-core/src/
    Input Yarn does not write (CRLF, tabs, inline meta, top-level
    `resolutions:` blocks, ...) never panics, hangs or causes UB, but its result
    is unspecified.
-4. Bodies of 2.5 MB or more are cut into two chunks per rayon thread, at entry
-   starts (blank line + non-whitespace byte), and scanned in parallel. UTF-8
-   validation (`parse_bytes`, `parse_file`) uses the same split. A sequential
-   stitch walks the chunks with the position the sequential loop would be at:
-   chunks starting there are used as they are, chunks behind it are cleared,
-   others are scanned again from it. The result is identical to a sequential
-   parse for every split, including the stop and error point.
+4. Bodies are cut into two chunks per rayon thread (one chunk on a one-thread
+   pool), at entry starts (blank line + non-whitespace byte), and scanned in
+   parallel. UTF-8 validation (`parse_bytes`, `parse_file`) uses the same split.
+   A sequential stitch walks the chunks with the position the sequential loop
+   would be at: chunks starting there are used as they are, chunks behind it
+   are cleared, others are scanned again from it. The result is identical to a
+   sequential parse for every split, including the stop and error point.
 5. The per-chunk span tables ("segments") are the final storage of the
    returned `berry::Lockfile`; every accessor (`EntryView::dependencies()`,
    `Descriptor::ident()`, ...) slices the source text on access. The seven
@@ -70,7 +70,7 @@ Edge cases outside normal lockfile use; none needs action in CI or local dev.
 - `parse` called from inside a rayon task waits with `join`, so that worker may run other queued tasks meanwhile (normal rayon behaviour).
 - node-bindings `parse(Buffer)`: do not pass a `SharedArrayBuffer`-backed buffer that a Worker mutates during the call.
 - The error detail string (offending key, found value) is not length-capped.
-- `parse_file` maps large files: see its docs for the caller contract while Yarn rewrites `yarn.lock`.
+- `parse_file` maps non-empty regular files: see its docs for the caller contract while Yarn rewrites `yarn.lock`.
 
 ## Usage Examples
 

@@ -106,7 +106,7 @@ fn parallel_parse_allocations(src: &str) {
   let lockfile = berry::parse(src).unwrap();
   let k = lockfile.__segments();
   drop(lockfile);
-  if std::thread::available_parallelism().map_or(1, usize::from) > 1 {
+  if rayon::current_num_threads() > 1 {
     assert!(k > 1, "the large input must be split");
   }
   let ((allocs, reallocs), lockfile) = count(|| berry::parse(src).unwrap());
@@ -121,6 +121,51 @@ fn parallel_parse_allocations(src: &str) {
   let ((allocs, reallocs), lockfile) = count(|| berry::parse_with(src, &mut buffers).unwrap());
   assert_eq!((allocs, reallocs), (0, 0), "recycled parallel parse");
   drop(lockfile);
+}
+
+/// High-core pools must parse every fixture and the large input without window
+/// spills or extra allocations.
+fn high_core_pool_allocations(
+  src: &str,
+  fixtures: &[(String, String)],
+  pools: &mut Vec<rayon::ThreadPool>,
+) {
+  let pool = rayon::ThreadPoolBuilder::new()
+    .num_threads(64)
+    .build()
+    .unwrap();
+  pool.broadcast(|_| {});
+  pool.install(|| {
+    let mut buffers = Buffers::new();
+    for (name, input) in fixtures
+      .iter()
+      .map(|(n, s)| (n.as_str(), s.as_str()))
+      .chain([("large", src)])
+    {
+      let lockfile = berry::parse(input).unwrap();
+      let k = lockfile.__segments();
+      drop(lockfile);
+      let ((allocs, reallocs), lockfile) = count(|| berry::parse(input).unwrap());
+      assert_eq!(lockfile.__segments(), k, "{name}: 64-thread segments");
+      assert_eq!(lockfile.__spills(), 0, "{name}: 64-thread spills");
+      assert_eq!(allocs, 8, "{name}: fresh 64-thread parse ({k} chunks)");
+      assert_eq!(reallocs, 0, "{name}: fresh 64-thread reallocs ({k} chunks)");
+      drop(lockfile);
+
+      buffers = berry::parse_with(input, &mut buffers)
+        .unwrap()
+        .into_buffers();
+      let ((allocs, reallocs), lockfile) =
+        count(|| berry::parse_with(input, &mut buffers).unwrap());
+      assert_eq!(
+        (allocs, reallocs),
+        (0, 0),
+        "{name}: recycled 64-thread parse"
+      );
+      buffers = lockfile.into_buffers();
+    }
+  });
+  pools.push(pool);
 }
 
 fn compact_source(entries: usize) -> String {
@@ -147,10 +192,9 @@ fn compact_source(entries: usize) -> String {
 }
 
 /// Count both sequential and parallel derivation after warming all arenas.
-fn compact_parse_allocations() {
+fn compact_parse_allocations(pools: &mut Vec<rayon::ThreadPool>) {
   let small = compact_source(40);
   let large = compact_source(10_000);
-  assert!(large.len() > berry::__PARALLEL_MIN);
   let options = berry::ParseOptions::extended();
 
   // An all-workspace compact input needs no synthetic string storage,
@@ -205,12 +249,11 @@ fn compact_parse_allocations() {
           };
           assert_eq!(entry.resolution(), Some(expected.as_str()));
         }
-        if src.len() > berry::__PARALLEL_MIN {
-          assert_eq!(lockfile.__segments() > 1, threads > 1);
-        }
+        assert_eq!(lockfile.__segments() > 1, threads > 1);
         buffers = lockfile.into_buffers();
       }
     });
+    pools.push(pool);
   }
 }
 
@@ -236,28 +279,30 @@ fn workspace_hydration_allocation_scaling() {
 #[test]
 fn allocation_counts() {
   let mut buffers = Buffers::new();
-  for (name, src) in fixtures() {
-    let lockfile = berry::parse(&src).unwrap();
+  let all_fixtures = fixtures();
+  for (name, src) in &all_fixtures {
+    let lockfile = berry::parse(src).unwrap();
     let entries = lockfile.len();
     drop(lockfile);
 
     // Warm the buffers, then a second parse must not allocate at all.
-    let lockfile = berry::parse_with(&src, &mut buffers).unwrap();
+    let lockfile = berry::parse_with(src, &mut buffers).unwrap();
     buffers = lockfile.into_buffers();
-    let ((allocs, reallocs), lockfile) = count(|| berry::parse_with(&src, &mut buffers).unwrap());
+    let ((allocs, reallocs), lockfile) = count(|| berry::parse_with(src, &mut buffers).unwrap());
     assert_eq!((allocs, reallocs), (0, 0), "{name}: recycled parse");
     assert_eq!(lockfile.len(), entries);
     buffers = lockfile.into_buffers();
 
     // A fresh parse: the segment list and the seven table buffers, none of
     // which grows.
-    let ((allocs, reallocs), lockfile) = count(|| berry::parse(&src).unwrap());
+    let ((allocs, reallocs), lockfile) = count(|| berry::parse(src).unwrap());
     assert_eq!(allocs, 8, "{name}: fresh parse");
     assert_eq!(reallocs, 0, "{name}: fresh parse reallocated");
     drop(lockfile);
   }
 
-  parallel_parse_allocations(&large(&fixtures()));
+  let large_input = large(&all_fixtures);
+  parallel_parse_allocations(&large_input);
   let small = format!("{HEAD}\"a@npm:1\":\n  version: 1\n");
   let ((allocs, _), _) = count(|| berry::parse(&small).unwrap());
   assert_eq!(allocs, 8, "small parse");
@@ -300,6 +345,11 @@ fn allocation_counts() {
   assert_eq!(lf.len(), 20);
   assert_eq!(lf.__spills(), 0, "one graph row per compact entry");
 
-  compact_parse_allocations();
+  // Keep temporary rayon pools alive until all allocation counts finish so
+  // asynchronous worker-thread teardown never overlaps a counted section.
+  let mut pools = Vec::new();
+  compact_parse_allocations(&mut pools);
   workspace_hydration_allocation_scaling();
+  high_core_pool_allocations(&large_input, &all_fixtures, &mut pools);
+  drop(pools);
 }

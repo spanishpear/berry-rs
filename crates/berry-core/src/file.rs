@@ -1,8 +1,9 @@
-//! [`crate::parse_file`]: read or map a lockfile, validate it and parse it.
+//! [`crate::parse_file`]: map or read a lockfile, validate it and parse it.
 //!
-//! Regular files of [`MAP_MIN`] bytes or more are memory-mapped read-only, so
-//! the parse reads the page cache directly and the validation and chunk scans
-//! fault pages in parallel. Everything else is read into a reusable buffer.
+//! Non-empty regular files are memory-mapped read-only, so the parse reads the
+//! page cache directly and validation and chunk scans fault pages in parallel.
+//! Empty files, non-regular files (pipes, devices), and files that cannot be
+//! mapped fall back to reading into a reusable buffer.
 //! See [`crate::parse_file`] for the contract on concurrent writes.
 
 use crate::error::{Error, ErrorKind};
@@ -17,11 +18,6 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-
-/// Regular files smaller than this are read rather than mapped (mapping
-/// costs more than copying a small file: measured at the process level,
-/// 300 KB map 1.4 vs read 1.5 ms, 1.9 MB 3.5 vs 4.4 ms).
-pub const MAP_MIN: usize = 256 * 1024;
 
 /// A read-only file mapping that was validated as UTF-8 when created.
 pub struct MappedText {
@@ -144,7 +140,7 @@ pub fn parse_file_with(
     return Err(too_large(path));
   }
   if meta.is_file()
-    && len >= MAP_MIN
+    && len > 0
     && let Some(mapped) = map_file(&file, path)?
   {
     return Lockfile::parse_source(Source::Mapped(mapped), buffers, Plan::Auto, options)
@@ -192,15 +188,19 @@ fn prefetch(map: &Mmap) {
   if looks_cached(map) {
     return;
   }
-  let chunks = auto_chunks(map.len());
+  let chunks = auto_chunks();
   if chunks == 1 {
     drop(map.advise(Advice::WillNeed));
     return;
   }
-  let step = map.len().div_ceil(chunks);
-  (0..chunks).into_par_iter().for_each(|i| {
+  let step = map.len().div_ceil(chunks).max(64 * 1024);
+  let ranges = map.len().div_ceil(step);
+  (0..ranges).into_par_iter().for_each(|i| {
     let at = (i * step).min(map.len());
     let n = step.min(map.len() - at);
+    if n == 0 {
+      return;
+    }
     #[cfg(target_os = "linux")]
     if map.advise_range(Advice::PopulateRead, at, n).is_ok() {
       return;
@@ -213,8 +213,8 @@ fn prefetch(map: &Mmap) {
 #[cfg(target_os = "linux")]
 const CACHE_SAMPLES: usize = 16;
 
-/// `true` if [`CACHE_SAMPLES`] pages spread over `map` are all in the page
-/// cache (`mincore(2)`, a few microseconds): then nothing needs to be read
+/// `true` if up to [`CACHE_SAMPLES`] pages spread over `map` are all in the
+/// page cache (`mincore(2)`, a few microseconds): then nothing needs to be read
 /// from the device and a prefetch only costs time. A file that is only
 /// partly cached is likely to miss a sample and gets the prefetch. Any
 /// `mincore` failure counts as not cached.
@@ -223,19 +223,22 @@ pub fn looks_cached(map: &[u8]) -> bool {
   // Sample offsets are multiples of this, so they are page-aligned for page
   // sizes up to 64 KiB (larger pages make `mincore` fail: not cached).
   const ALIGN: usize = 64 * 1024;
-  let stride = map.len() / CACHE_SAMPLES;
-  (0..CACHE_SAMPLES).all(|k| {
+  let stride = (map.len() / CACHE_SAMPLES).max(ALIGN);
+  for k in 0..CACHE_SAMPLES {
     let off = (k * stride) / ALIGN * ALIGN;
     if off >= map.len() {
-      return true;
+      break;
     }
     let mut v = 0u8;
     // SAFETY: `mincore` only looks up the page of an address (it fails for
     // an unaligned or unmapped one, never reads it) and writes one status
     // byte per page of the length, here exactly one, into `v`.
     let r = unsafe { libc::mincore(map.as_ptr().add(off).cast_mut().cast(), 1, &raw mut v) };
-    r == 0 && v & 1 == 1
-  })
+    if r != 0 || v & 1 == 0 {
+      return false;
+    }
+  }
+  true
 }
 
 /// Without `mincore`, assume a prefetch is worth it.

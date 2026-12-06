@@ -34,12 +34,12 @@
 //! `yarn.lock` in place), each with a `_with`
 //! variant that reuses [`Buffers`].
 //!
-//! Inputs of 2.5 MB and more are parsed in parallel on the current rayon
-//! pool; the result is always identical to a sequential parse.
-//! `RAYON_NUM_THREADS=1` (or a one-thread `ThreadPool::install`) makes every
-//! parse sequential. A parse called from inside a rayon pool whose workers are
-//! all busy with long tasks waits for them; latency-sensitive callers should
-//! call it from outside the pool.
+//! Inputs are parsed in parallel on the current rayon pool; the result is
+//! always identical to a sequential parse. `RAYON_NUM_THREADS=1` (or a
+//! one-thread `ThreadPool::install`) makes every parse sequential. A parse
+//! called from inside a rayon pool whose workers are all busy with long tasks
+//! waits for them; latency-sensitive callers should call it from outside the
+//! pool.
 //!
 //! ----
 //! This project is not affiliated with Yarn or the Yarn team.
@@ -111,9 +111,9 @@ pub fn parse_with<'a>(src: &'a str, buffers: &mut Buffers) -> Result<Lockfile<'a
 
 /// [`parse`] for input given as bytes, e.g. a file read with `std::fs::read`.
 ///
-/// The bytes are validated as UTF-8 first (in parallel for large inputs,
-/// like the parse), then parsed. Invalid UTF-8 is
-/// [`ErrorKind::InvalidUtf8`] at the length of the longest valid prefix.
+/// The bytes are validated as UTF-8 first (in parallel, like the parse), then
+/// parsed. Invalid UTF-8 is [`ErrorKind::InvalidUtf8`] at the length of the
+/// longest valid prefix.
 pub fn parse_bytes(src: &[u8]) -> Result<Lockfile<'_>, Error> {
   ParseOptions::standard().parse_bytes(src)
 }
@@ -123,12 +123,12 @@ pub fn parse_bytes_with<'a>(src: &'a [u8], buffers: &mut Buffers) -> Result<Lock
   ParseOptions::standard().parse_bytes_with(src, buffers)
 }
 
-/// Read (or memory-map) and parse a lockfile file.
+/// Map (or read) and parse a lockfile file.
 ///
 /// The returned [`Lockfile`] owns the text, so it is `'static`: it can
-/// outlive `path` and be sent to another thread. Regular files of 256 KiB
-/// or more are memory-mapped read-only and validated as UTF-8 in parallel;
-/// smaller files and anything that is not a regular file (pipes, devices) are
+/// outlive `path` and be sent to another thread. Non-empty regular files are
+/// memory-mapped read-only and validated as UTF-8 in parallel; empty files,
+/// non-regular files (pipes, devices), and files that cannot be mapped are
 /// read with `read(2)`. Errors carry the path and, for parse errors, the
 /// line and column (`path:line:column: message`).
 ///
@@ -187,8 +187,6 @@ pub fn __parse_chunked_with(
   )
 }
 
-#[doc(hidden)]
-pub use pipeline::PARALLEL_MIN as __PARALLEL_MIN;
 /// Test hook (not part of the API): parse with chunks starting at exactly
 /// these byte offsets (moved forward to a char boundary; offsets inside the
 /// preamble, out of order or past the end are ignored). The result must be
