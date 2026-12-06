@@ -52,7 +52,7 @@ pub struct Buffers {
   pub(crate) segs: Vec<Segment>,
   /// Reusable storage for synthetic resolution and dependency text.
   pub(crate) arena: String,
-  /// The read buffer of [`crate::parse_file_with`] (small files).
+  /// The read buffer of [`crate::parse_file_with`] (non-mapped files).
   pub(crate) text: Vec<u8>,
 }
 

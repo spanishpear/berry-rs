@@ -1,7 +1,7 @@
-//! `parse_bytes`: UTF-8 validation (parallel for large inputs) followed by
-//! the parse. Valid input must parse exactly like `parse(&str)`; invalid
-//! input must fail with `InvalidUtf8` at `std`'s `valid_up_to`, wherever the
-//! validation pieces are cut.
+//! `parse_bytes`: parallel UTF-8 validation followed by the parse. Valid
+//! input must parse exactly like `parse(&str)`; invalid input must fail with
+//! `InvalidUtf8` at `std`'s `valid_up_to`, wherever the validation pieces are
+//! cut.
 
 use berry::{Buffers, ErrorKind};
 use berry_test::differential::{Rng, same_result};

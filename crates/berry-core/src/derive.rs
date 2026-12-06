@@ -435,7 +435,7 @@ mod tests {
       &src,
       &mut slabs,
       &mut segments,
-      Plan::Auto,
+      Plan::Target(usize::MAX),
       ParseOptions::extended(),
     )
     .unwrap();

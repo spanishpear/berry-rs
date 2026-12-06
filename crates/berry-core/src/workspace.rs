@@ -741,17 +741,10 @@ impl Lockfile<'_> {
     let slabs = &self.slabs;
     let segments = &self.segs[..self.used];
     let items = workspaces(segments, slabs, text);
-    let pending: Vec<_> = if items.len() > 1 {
-      items
-        .par_iter()
-        .map(|item| plan_workspace(item, segments, slabs, text, source))
-        .collect()
-    } else {
-      items
-        .iter()
-        .map(|item| plan_workspace(item, segments, slabs, text, source))
-        .collect()
-    };
+    let pending: Vec<_> = items
+      .par_iter()
+      .map(|item| plan_workspace(item, segments, slabs, text, source))
+      .collect();
     let mut plans: Vec<Vec<PendingEntry>> = (0..segments.len()).map(|_| Vec::new()).collect();
     for (item, result) in items.iter().zip(pending) {
       if let Some(entry) = result? {

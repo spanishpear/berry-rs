@@ -1,4 +1,4 @@
-//! UTF-8 validation of byte input, in parallel for large inputs.
+//! Parallel UTF-8 validation of byte input.
 //!
 //! The input is split recursively (`rayon::join`, no allocation) right after
 //! a `'\n'`. A `'\n'` byte never occurs inside a multi-byte sequence, so every
@@ -13,7 +13,7 @@ use crate::pipeline::auto_chunks;
 
 /// Validate `b` as UTF-8 in as many pieces as the parse will use chunks.
 pub fn validate(b: &[u8]) -> Result<&str, Error> {
-  validate_in(b, b.len().div_ceil(auto_chunks(b.len())))
+  validate_in(b, b.len().div_ceil(auto_chunks()))
 }
 
 /// [`validate`] with pieces of about `piece` bytes (0: one piece).

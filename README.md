@@ -1,6 +1,6 @@
 # Berry - High-Performance Yarn Lockfile Parser
 
-A high-performance parser for Yarn v3/v4 lockfiles. It scans the file once into flat span tables and parses large files in parallel, with a fixed 8 allocations per parse (none when buffers are reused).
+A high-performance parser for Yarn v3/v4 lockfiles. It scans the file once into flat span tables and parses in parallel, with a fixed 8 allocations per parse (none when buffers are reused).
 A 24 MB lockfile parses in about 2 ms on 32 cores; see [BENCHMARKING.md](dev-docs/BENCHMARKING.md).
 
 ## Layout

@@ -1,4 +1,4 @@
-//! The default parse is parallel above a size threshold (rayon). Whatever the
+//! The default parse runs in parallel on the current rayon pool. Whatever the
 //! pool, thread count or nesting, the result must be the sequential one:
 //! same entries, stop offset, remaining text, error kind and offset.
 
@@ -21,8 +21,8 @@ fn fixture(name: &str) -> String {
   std::fs::read_to_string(p).unwrap()
 }
 
-/// A ~6 MB lockfile (above both thresholds): the body of the largest fixture
-/// three times over (entries may repeat; the parser does not care).
+/// A ~6 MB lockfile: the body of the largest fixture three times over
+/// (entries may repeat; the parser does not care).
 fn large() -> &'static str {
   static LARGE: OnceLock<String> = OnceLock::new();
   LARGE.get_or_init(|| {
@@ -64,7 +64,6 @@ fn with_paragraph_at(src: &str, fraction: f64, what: &str) -> String {
 #[test]
 fn large_input_is_split_and_matches_sequential() {
   let src = large();
-  assert!(src.len() > berry::__PARALLEL_MIN);
   let want = sequential(src);
   let got = berry::parse(src);
   if rayon::current_num_threads() > 1 {
@@ -102,17 +101,24 @@ fn every_thread_count_and_chunk_size_matches_sequential() {
 }
 
 #[test]
-fn thresholds_decide_the_split() {
+fn pool_size_decides_the_split() {
   let medium = fixture("resolutions-patches.yarn.lock");
-  assert!(medium.len() < berry::__PARALLEL_MIN);
+  let small = fixture("minimal-berry.lock");
   pool(8).install(|| {
-    assert_eq!(berry::parse(&medium).unwrap().__segments(), 1);
+    assert!(berry::parse(&small).unwrap().__segments() > 1);
+    assert!(berry::parse(&medium).unwrap().__segments() > 1);
     assert!(berry::parse(large()).unwrap().__segments() > 1);
   });
   // A one-thread pool never splits.
-  pool(1).install(|| assert_eq!(berry::parse(large()).unwrap().__segments(), 1));
+  pool(1).install(|| {
+    assert_eq!(berry::parse(&small).unwrap().__segments(), 1);
+    assert_eq!(berry::parse(large()).unwrap().__segments(), 1);
+  });
   // At most 2 x threads chunks.
-  pool(3).install(|| assert!(berry::parse(large()).unwrap().__segments() <= 6));
+  pool(3).install(|| {
+    assert!(berry::parse(&small).unwrap().__segments() <= 6);
+    assert!(berry::parse(large()).unwrap().__segments() <= 6);
+  });
 }
 
 #[test]
@@ -235,18 +241,17 @@ fn prefix_of_large(len: usize) -> &'static str {
   &src[..cut]
 }
 
-/// Inputs around every size threshold, and large bodies that are not
-/// lockfile entries (blank, whitespace-only, junk) or use other encodings
-/// of the same text (CRLF, BOM, non-ASCII ranges), parse as the sequential
-/// loop does with any thread count, as `&str` and as bytes.
+/// Inputs of various sizes, and large bodies that are not lockfile entries
+/// (blank, whitespace-only, junk) or use other encodings of the same text
+/// (CRLF, BOM, non-ASCII ranges), parse as the sequential loop does with any
+/// thread count, as `&str` and as bytes.
 #[test]
-fn inputs_around_the_thresholds_match_sequential_at_any_thread_count() {
+fn varied_sizes_and_edge_bodies_match_sequential_at_any_thread_count() {
   let head_end = large().find("\n\n\"").unwrap() + 2;
   let head = &large()[..head_end];
   let mut inputs: Vec<(String, String)> = Vec::new();
-  let at = berry::__PARALLEL_MIN;
-  for len in [at - 1, at, at + 1, at + 4096] {
-    // Pad the cut prefix to exactly `len` bytes with blank lines.
+  for len in [4096, 256 << 10, 2_500_000] {
+    // Pad the cut prefix to `len` bytes with blank lines.
     let p = prefix_of_large(len);
     let pad = "\n".repeat(len.saturating_sub(p.len()));
     inputs.push((format!("{len} bytes"), format!("{p}{pad}")));
