@@ -23,7 +23,10 @@ crates/berry-core/src/
 ├── view.rs            # (private) EntryView, list views (Descriptors, Dependencies, Bins, ...), LinkType, DependencyMeta
 ├── graph.rs           # (private) embedded instance-graph views (Virtuals, Overrides, WorkspacePath)
 ├── semver_range.rs    # (private) workspace descriptor range matching
-├── workspace.rs       # (private) workspace edge hydration traits and Lockfile::with_workspace_edges(_using)
+├── workspace.rs       # (private) pooled parallel workspace edge planning and in-place table hydration
+├── workspace/fs.rs    # (private, workspace-manifests) FsWorkspaceManifests filesystem adapter
+├── workspace/json.rs  # (private, workspace-manifests) package.json dependency extraction
+├── workspace/tests.rs # (private, test) workspace edge hydration unit tests
 ├── error.rs           # (private) 8-byte Error { offset, kind }, lazy line/column + description
 └── ident.rs           # Ident, Range, Protocol, Descriptor, Locator (views over the source text)
 ```

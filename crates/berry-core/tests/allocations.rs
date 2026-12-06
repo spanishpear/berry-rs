@@ -268,7 +268,7 @@ fn compact_parse_allocations(pools: &mut Vec<rayon::ThreadPool>) {
   }
 }
 
-fn workspace_hydration_allocation_scaling() {
+fn workspace_hydration_allocation_scaling(pools: &mut Vec<rayon::ThreadPool>) {
   let src = HEAD.replace(
     "  cacheKey: 10\n\n",
     "  cacheKey: 10\n  instanceGraph: 1\n  compactLockfile: workspaceEdges\n\n",
@@ -282,9 +282,44 @@ fn workspace_hydration_allocation_scaling() {
     count(|| lockfile.with_workspace_edges_using(&provider).unwrap());
   assert_eq!(hydrated.entry(0).unwrap().dependencies().len(), 1000);
   assert!(
-    allocs + reallocs < 80,
+    allocs + reallocs < 48,
     "hydrating 1000 edges allocated {allocs} times and reallocated {reallocs} times"
   );
+
+  // Hydrating many workspaces pools scratch and chunk storage instead of
+  // allocating per workspace.
+  let mut multi_src = HEAD.replace(
+    "  cacheKey: 10\n\n",
+    "  cacheKey: 10\n  instanceGraph: 1\n  compactLockfile: workspaceEdges\n\n",
+  );
+  let mut multi_provider = BTreeMap::new();
+  for i in 0..200 {
+    writeln!(
+      multi_src,
+      "\"app{i}@workspace:packages/app{i}\":\n  resolution: \"app{i}@workspace:packages/app{i}\"\n"
+    )
+    .unwrap();
+    multi_provider.insert(
+      format!("packages/app{i}"),
+      vec![("localA", "workspace:^"), ("localB", "workspace:*")],
+    );
+  }
+  let single_thread_pool = rayon::ThreadPoolBuilder::new()
+    .num_threads(1)
+    .build()
+    .unwrap();
+  single_thread_pool.broadcast(|_| {});
+  single_thread_pool.install(|| {
+    let lf = berry::ParseOptions::extended().parse(&multi_src).unwrap();
+    let ((m_allocs, m_reallocs), hydrated) =
+      count(|| lf.with_workspace_edges_using(&multi_provider).unwrap());
+    assert_eq!(hydrated.len(), 200);
+    assert!(
+      m_allocs + m_reallocs < 32,
+      "hydrating 200 workspaces allocated {m_allocs} times and reallocated {m_reallocs} times"
+    );
+  });
+  pools.push(single_thread_pool);
 }
 
 #[test]
@@ -364,7 +399,7 @@ fn allocation_counts() {
   // asynchronous worker-thread teardown never overlaps a counted section.
   let mut pools = Vec::new();
   compact_parse_allocations(&mut pools);
-  workspace_hydration_allocation_scaling();
+  workspace_hydration_allocation_scaling(&mut pools);
   high_core_pool_allocations(&large_input, &all_fixtures, &mut pools);
   drop(pools);
 }

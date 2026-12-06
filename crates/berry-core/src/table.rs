@@ -396,6 +396,18 @@ impl Slabs {
     (entries, descs)
   }
 
+  /// Split mutable entry windows alongside shared dependency windows for
+  /// parallel workspace edge hydration without cloning or allocating range vectors.
+  pub fn deps_windows(&mut self) -> EntryRowWindows<'_> {
+    EntryRowWindows {
+      epoch: self.epoch,
+      base: 0,
+      entries: &mut self.entries.0,
+      rows: &self.deps,
+      split_tabs: |tabs| (&mut tabs.entries, &tabs.deps),
+    }
+  }
+
   /// Mutate a segment's initialized entry rows in place.
   #[cfg(test)]
   pub fn entries_mut<'w>(&'w mut self, tabs: &'w mut SegTabs) -> &'w mut [EntryRec] {
@@ -446,7 +458,10 @@ impl<'w> EntryRowWindows<'w> {
   }
 
   /// Borrow one segment's initialized mutable entries and paired [`NameRange`] rows.
-  pub fn rows(self, tabs: &'w mut SegTabs) -> (&'w mut [EntryRec], &'w [NameRange]) {
+  pub fn rows<'t>(self, tabs: &'t mut SegTabs) -> (&'t mut [EntryRec], &'t [NameRange])
+  where
+    'w: 't,
+  {
     let tabs_epoch = tabs.epoch;
     let (entries_win, rows_win) = (self.split_tabs)(tabs);
     let entries = entries_win.get_mut(self.epoch, tabs_epoch, self.base, self.entries);
@@ -529,25 +544,12 @@ pub const fn wanted(bytes: usize, graph: bool) -> [usize; TABLES] {
   ]
 }
 
-impl Slabs {
-  /// Move a segment's initialized rows into owned storage before hydrating
-  /// workspace edges. The original slab windows remain untouched.
-  pub(crate) fn workspace_rows<'w>(
-    &self,
-    tabs: &'w mut SegTabs,
-  ) -> (&'w mut Vec<EntryRec>, &'w mut Vec<NameRange>) {
-    let epoch = tabs.epoch;
-    let entries = &mut tabs.entries;
-    if !entries.spilled {
-      entries.spill = self.entries.get(self.epoch, epoch, entries).to_vec();
-      entries.spilled = true;
-    }
-    let deps = &mut tabs.deps;
-    if !deps.spilled {
-      deps.spill = self.deps.get(self.epoch, epoch, deps).to_vec();
-      deps.spilled = true;
-    }
-    (&mut entries.spill, &mut deps.spill)
+impl SegTabs {
+  /// Replace this segment's dependency rows with `rows`, leaving the slab window untouched.
+  pub fn replace_deps(&mut self, rows: Vec<NameRange>) {
+    self.deps.len = rows.len();
+    self.deps.spill = rows;
+    self.deps.spilled = true;
   }
 }
 
