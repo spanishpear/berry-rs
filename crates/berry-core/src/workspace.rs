@@ -822,7 +822,8 @@ impl Lockfile<'_> {
       return Ok(self);
     }
     let fs = FsWorkspaceManifests::new(root.as_ref());
-    self.with_workspace_manifests(&fs)
+    let adapter = fs::FsManifestEdges::new(&fs);
+    self.with_workspace_edges_using(&adapter)
   }
 }
 

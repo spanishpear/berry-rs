@@ -24,7 +24,7 @@ crates/berry-core/src/
 ├── graph.rs           # (private) embedded instance-graph views (Virtuals, Overrides, WorkspacePath)
 ├── semver_range.rs    # (private) workspace descriptor range matching
 ├── workspace.rs       # (private) pooled parallel workspace edge planning and in-place table hydration
-├── workspace/fs.rs    # (private, workspace-manifests) FsWorkspaceManifests filesystem adapter
+├── workspace/fs.rs    # (private, workspace-manifests) scoped root-fd openat + bounded worker manifest buffers
 ├── workspace/json.rs  # (private, workspace-manifests) SIMD fast package.json scanner + serde_json fallback
 ├── workspace/tests.rs # (private, test) workspace edge hydration unit tests
 ├── error.rs           # (private) 8-byte Error { offset, kind }, lazy line/column + description
