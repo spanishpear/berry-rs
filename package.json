@@ -24,19 +24,19 @@
 		"test": "yarn workspace @berry/core test"
 	},
 	"devDependencies": {
-		"@napi-rs/cli": "^3.1.5",
-		"@oxc-node/core": "^0.0.32",
+		"@napi-rs/cli": "^3.11.1",
+		"@oxc-node/core": "^1.0.3",
 		"@taplo/cli": "^0.7.0",
-		"@types/node": "^24.3.0",
-		"ava": "^6.2.0",
-		"chalk": "^5.4.1",
+		"@types/node": "^26.6.11",
+		"ava": "^8.6.0",
+		"chalk": "^6.0.1",
 		"husky": "^9.1.7",
-		"lint-staged": "^16.1.5",
-		"npm-run-all2": "^8.0.4",
-		"oxlint": "^1.12.0",
-		"prettier": "^3.5.3",
-		"tinybench": "^5.0.0",
-		"typescript": "^5.8.3"
+		"lint-staged": "^17.7.0",
+		"npm-run-all2": "^9.1.0",
+		"oxlint": "^1.96.0",
+		"prettier": "^3.10.2",
+		"tinybench": "^6.2.5",
+		"typescript": "^6.0.3"
 	},
 	"packageManager": "yarn@4.9.2"
 }
