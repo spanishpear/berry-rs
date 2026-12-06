@@ -369,7 +369,10 @@ macro_rules! list_view {
 
 list_view!(
   /// An entry's descriptors ([`EntryView::descriptors`]).
-  Descriptors, DescriptorIter, NameRange, Descriptor<'l>,
+  Descriptors,
+  DescriptorIter,
+  NameRange,
+  Descriptor<'l>,
   |src, d| descriptor(src, d)
 );
 
@@ -377,27 +380,39 @@ list_view!(
   /// `dependencies` or `peerDependencies` lines ([`EntryView::dependencies`]),
   /// in source order, each as a [`Descriptor`] (`ident()` is the key,
   /// `range()` the value).
-  Dependencies, DependencyIter, NameRange, Descriptor<'l>,
+  Dependencies,
+  DependencyIter,
+  NameRange,
+  Descriptor<'l>,
   |src, d| descriptor(src, d)
 );
 
 list_view!(
   /// `bin` lines `(name, path)` ([`EntryView::bin`]), in source order.
-  Bins, BinIter, NameRange, (&'l str, &'l str),
+  Bins,
+  BinIter,
+  NameRange,
+  (&'l str, &'l str),
   |src, b| (b.name.get(src), b.range.get(src))
 );
 
 list_view!(
   /// `dependenciesMeta` items ([`EntryView::dependencies_meta`]), in source
   /// order.
-  DependenciesMeta, DependencyMetaIter, (Span, PackedMeta), (Ident<'l>, DependencyMeta),
+  DependenciesMeta,
+  DependencyMetaIter,
+  (Span, PackedMeta),
+  (Ident<'l>, DependencyMeta),
   |src, m| (Ident::new(m.0.get(src)), dependency_meta(m.1))
 );
 
 list_view!(
   /// `peerDependenciesMeta` items ([`EntryView::peer_dependencies_meta`]),
   /// in source order.
-  PeerDependenciesMeta, PeerDependencyMetaIter, (Span, PackedMeta), (Ident<'l>, PeerDependencyMeta),
+  PeerDependenciesMeta,
+  PeerDependencyMetaIter,
+  (Span, PackedMeta),
+  (Ident<'l>, PeerDependencyMeta),
   |src, m| (Ident::new(m.0.get(src)), peer_dependency_meta(m.1))
 );
 

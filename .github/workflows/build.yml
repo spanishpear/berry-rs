@@ -38,6 +38,8 @@ jobs:
           targets: ${{ matrix.settings.target }}
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
       - name: Setup toolchain
         run: ${{ matrix.settings.setup }}
         if: ${{ matrix.settings.setup }}
