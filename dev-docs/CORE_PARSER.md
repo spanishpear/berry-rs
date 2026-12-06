@@ -25,7 +25,7 @@ crates/berry-core/src/
 ├── semver_range.rs    # (private) workspace descriptor range matching
 ├── workspace.rs       # (private) pooled parallel workspace edge planning and in-place table hydration
 ├── workspace/fs.rs    # (private, workspace-manifests) FsWorkspaceManifests filesystem adapter
-├── workspace/json.rs  # (private, workspace-manifests) package.json dependency extraction
+├── workspace/json.rs  # (private, workspace-manifests) SIMD fast package.json scanner + serde_json fallback
 ├── workspace/tests.rs # (private, test) workspace edge hydration unit tests
 ├── error.rs           # (private) 8-byte Error { offset, kind }, lazy line/column + description
 └── ident.rs           # Ident, Range, Protocol, Descriptor, Locator (views over the source text)

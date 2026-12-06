@@ -1,8 +1,15 @@
-//! `package.json` dependency extraction for compact workspace edges.
+//! Fast `package.json` dependency extraction for compact workspace edges.
 //!
-//! Extracts workspace dependencies from `"dependencies"`,
-//! `"optionalDependencies"`, and `"devDependencies"` in Yarn Berry's canonical
-//! precedence order while preserving RFC-8259 duplicate-key semantics.
+//! Typical `package.json` manifests are small UTF-8 objects whose dependency
+//! tables contain unescaped string keys and values. [`try_scan_manifest_fast`]
+//! validates the entire JSON document in one zero-allocation byte pass (with
+//! SIMD string scanning and single-byte RFC-8259 escape support on ignored
+//! fields such as `"scripts"`) and streams borrowed slices from `"dependencies"`,
+//! `"optionalDependencies"`, and `"devDependencies"` in canonical precedence
+//! order. Any manifest containing `\uXXXX` escapes, escaped dependency strings,
+//! duplicate-key type overwrites, exponent numbers, or invalid JSON falls back
+//! to [`extract_workspace_edges_serde`] for exact RFC-8259 diagnostics and
+//! semantics.
 
 use super::{WorkspaceEdgeSink, WorkspaceEdgeSource, WorkspaceEdgesError};
 use crate::graph::WorkspacePath;
@@ -101,10 +108,410 @@ pub(super) fn extract_workspace_edges(
   path: impl Fn() -> PathBuf,
   sink: &mut WorkspaceEdgeSink<'_>,
 ) -> Result<(), WorkspaceEdgesError> {
+  if try_scan_manifest_fast(manifest, sink) {
+    return Ok(());
+  }
   extract_workspace_edges_serde(manifest, path, sink)
 }
 
-/// `serde_json` extractor handling string escape sequences, duplicate keys
+/// Maximum nesting depth accepted by [`JsonScanner`] before deferring to
+/// `serde_json`.
+const MAX_FAST_DEPTH: u8 = 48;
+
+/// Maximum byte length of a JSON number accepted by [`JsonScanner`] before
+/// deferring to `serde_json`.
+const MAX_FAST_NUMBER_LEN: usize = 20;
+
+/// Find the byte index of the first string delimiter or escape/control byte
+/// (`"`, `\`, or `< 0x20`) in `bytes`, or `None` if `bytes` ends first.
+#[inline]
+fn find_str_stop(bytes: &[u8]) -> Option<usize> {
+  let mut pos = 0usize;
+
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  {
+    use core::arch::x86_64::{
+      __m128i, _mm_cmpeq_epi8, _mm_max_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    };
+    let (chunks, _) = bytes.as_chunks::<16>();
+    // SAFETY: `target_feature = "sse2"` is verified at compile time, and
+    // `[u8; 16]` has the exact 16-byte initialized representation of `__m128i`.
+    unsafe {
+      let quote = _mm_set1_epi8(b'"'.cast_signed());
+      let slash = _mm_set1_epi8(b'\\'.cast_signed());
+      let ctrl_max = _mm_set1_epi8(0x1F);
+      for chunk in chunks {
+        let v: __m128i = core::mem::transmute(*chunk);
+        let eq_q = _mm_cmpeq_epi8(v, quote);
+        let eq_bs = _mm_cmpeq_epi8(v, slash);
+        let is_ctrl = _mm_cmpeq_epi8(_mm_max_epu8(v, ctrl_max), ctrl_max);
+        let mask =
+          _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(eq_q, eq_bs), is_ctrl)).cast_unsigned();
+        if mask != 0 {
+          return Some(pos + mask.trailing_zeros() as usize);
+        }
+        pos += 16;
+      }
+    }
+  }
+
+  #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+  {
+    use core::arch::aarch64::{vceqq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let (chunks, _) = bytes.as_chunks::<16>();
+    // SAFETY: `target_feature = "neon"` is verified at compile time, and each
+    // `chunk` is a valid `&[u8; 16]` reference with 16 initialized bytes.
+    unsafe {
+      let quote = vdupq_n_u8(b'"');
+      let slash = vdupq_n_u8(b'\\');
+      let ctrl_max = vdupq_n_u8(0x1F);
+      for chunk in chunks {
+        let v = vld1q_u8(chunk.as_ptr());
+        let stop = vorrq_u8(
+          vorrq_u8(vceqq_u8(v, quote), vceqq_u8(v, slash)),
+          vcleq_u8(v, ctrl_max),
+        );
+        if vmaxvq_u8(stop) != 0 {
+          break;
+        }
+        pos += 16;
+      }
+    }
+  }
+
+  while pos < bytes.len() {
+    let b = bytes[pos];
+    if b == b'"' || b == b'\\' || b < 0x20 {
+      return Some(pos);
+    }
+    pos += 1;
+  }
+  None
+}
+
+/// Scan `bytes` for the closing `"` of an unescaped JSON string, rejecting `\`
+/// escapes and unescaped RFC-8259 control characters (`< 0x20`).
+#[inline]
+fn find_plain_str_end(bytes: &[u8]) -> Option<usize> {
+  let stop = find_str_stop(bytes)?;
+  (bytes[stop] == b'"').then_some(stop)
+}
+
+/// Zero-allocation byte scanner over validated UTF-8 `package.json` text.
+struct JsonScanner<'a> {
+  src: &'a str,
+  bytes: &'a [u8],
+  pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+  /// Wrap `src` at byte position `0`.
+  #[inline]
+  const fn new(src: &'a str) -> Self {
+    Self {
+      src,
+      bytes: src.as_bytes(),
+      pos: 0,
+    }
+  }
+
+  /// Advance past RFC-8259 insignificant whitespace (` `, `\t`, `\n`, `\r`).
+  #[inline]
+  fn skip_ws(&mut self) {
+    while let Some(&b) = self.bytes.get(self.pos) {
+      if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+        self.pos += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  /// Consume `expected` if it is the next byte.
+  #[inline]
+  fn eat(&mut self, expected: u8) -> bool {
+    if self.bytes.get(self.pos) == Some(&expected) {
+      self.pos += 1;
+      true
+    } else {
+      false
+    }
+  }
+
+  /// Consume an exact literal keyword (`true`, `false`, or `null`).
+  #[inline]
+  fn eat_literal(&mut self, lit: &[u8]) -> Option<()> {
+    if self.bytes.get(self.pos..)?.starts_with(lit) {
+      self.pos += lit.len();
+      Some(())
+    } else {
+      None
+    }
+  }
+
+  /// Parse an unescaped JSON string literal and return its inner `&str`.
+  ///
+  /// Returns `None` if any `\` escape or unescaped control byte (`< 0x20`) is
+  /// encountered so the `serde_json` fallback can decode or reject it.
+  #[inline]
+  fn plain_str(&mut self) -> Option<&'a str> {
+    if !self.eat(b'"') {
+      return None;
+    }
+    let start = self.pos;
+    let rel = find_plain_str_end(&self.bytes[start..])?;
+    let end = start + rel;
+    self.pos = end + 1;
+    Some(&self.src[start..end])
+  }
+
+  /// Validate and skip a JSON string literal on an ignored manifest field,
+  /// accepting standard single-byte RFC-8259 escapes (`\"`, `\\`, `\/`, `\b`,
+  /// `\f`, `\n`, `\r`, `\t`) without allocating. `\uXXXX` or invalid escapes
+  /// return `None` so `serde_json` handles surrogate/hex validation.
+  #[inline]
+  fn skip_ignored_str(&mut self) -> Option<()> {
+    if !self.eat(b'"') {
+      return None;
+    }
+    loop {
+      let stop = find_str_stop(&self.bytes[self.pos..])?;
+      self.pos += stop;
+      match self.bytes[self.pos] {
+        b'"' => {
+          self.pos += 1;
+          return Some(());
+        }
+        b'\\' => {
+          let escaped = *self.bytes.get(self.pos + 1)?;
+          if matches!(
+            escaped,
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
+          ) {
+            self.pos += 2;
+          } else {
+            return None;
+          }
+        }
+        _ => return None,
+      }
+    }
+  }
+
+  /// Validate and skip a plain integer or decimal JSON number without
+  /// exponents. Numbers with `e`/`E` or >20 bytes defer to `serde_json`.
+  fn skip_number(&mut self) -> Option<()> {
+    let start = self.pos;
+    let _ = self.eat(b'-');
+    match *self.bytes.get(self.pos)? {
+      b'0' => {
+        self.pos += 1;
+        if matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+          return None;
+        }
+      }
+      b'1'..=b'9' => {
+        self.pos += 1;
+        while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+          self.pos += 1;
+        }
+      }
+      _ => return None,
+    }
+    if self.eat(b'.') {
+      if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+        return None;
+      }
+      self.pos += 1;
+      while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+        self.pos += 1;
+      }
+    }
+    if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+      return None;
+    }
+    (self.pos - start <= MAX_FAST_NUMBER_LEN).then_some(())
+  }
+
+  /// Validate and skip one arbitrary JSON value on an ignored manifest field.
+  fn skip_value(&mut self, depth: u8) -> Option<()> {
+    if depth > MAX_FAST_DEPTH {
+      return None;
+    }
+    self.skip_ws();
+    match *self.bytes.get(self.pos)? {
+      b'"' => self.skip_ignored_str(),
+      b'{' => {
+        self.pos += 1;
+        self.skip_ws();
+        if self.eat(b'}') {
+          return Some(());
+        }
+        loop {
+          self.skip_ignored_str()?;
+          self.skip_ws();
+          if !self.eat(b':') {
+            return None;
+          }
+          self.skip_value(depth + 1)?;
+          self.skip_ws();
+          if self.eat(b',') {
+            self.skip_ws();
+            continue;
+          }
+          return self.eat(b'}').then_some(());
+        }
+      }
+      b'[' => {
+        self.pos += 1;
+        self.skip_ws();
+        if self.eat(b']') {
+          return Some(());
+        }
+        loop {
+          self.skip_value(depth + 1)?;
+          self.skip_ws();
+          if self.eat(b',') {
+            self.skip_ws();
+            continue;
+          }
+          return self.eat(b']').then_some(());
+        }
+      }
+      b't' => self.eat_literal(b"true"),
+      b'f' => self.eat_literal(b"false"),
+      b'n' => self.eat_literal(b"null"),
+      b'-' | b'0'..=b'9' => self.skip_number(),
+      _ => None,
+    }
+  }
+
+  /// Validate a dependency map (`{ "pkg": "range", ... }`) whose keys and
+  /// values are all plain unescaped strings, returning its raw slice.
+  fn dep_object_span(&mut self) -> Option<&'a str> {
+    self.skip_ws();
+    let start = self.pos;
+    if !self.eat(b'{') {
+      return None;
+    }
+    self.skip_ws();
+    if self.eat(b'}') {
+      return Some(&self.src[start..self.pos]);
+    }
+    loop {
+      self.plain_str()?;
+      self.skip_ws();
+      if !self.eat(b':') {
+        return None;
+      }
+      self.skip_ws();
+      self.plain_str()?;
+      self.skip_ws();
+      if self.eat(b',') {
+        self.skip_ws();
+        continue;
+      }
+      if self.eat(b'}') {
+        return Some(&self.src[start..self.pos]);
+      }
+      return None;
+    }
+  }
+}
+
+/// Stream `(name, range)` pairs out of a slice previously validated by
+/// [`JsonScanner::dep_object_span`].
+fn emit_validated_dep_object(raw: &str, sink: &mut WorkspaceEdgeSink<'_>) {
+  let mut sc = JsonScanner::new(raw);
+  let _ = sc.eat(b'{');
+  sc.skip_ws();
+  if sc.eat(b'}') {
+    return;
+  }
+  while let Some(name) = sc.plain_str() {
+    sc.skip_ws();
+    let _ = sc.eat(b':');
+    sc.skip_ws();
+    let Some(range) = sc.plain_str() else {
+      break;
+    };
+    sink.push(name, range);
+    sc.skip_ws();
+    if sc.eat(b',') {
+      sc.skip_ws();
+    } else {
+      break;
+    }
+  }
+}
+
+/// Validate `manifest` in a single zero-allocation pass and emit workspace
+/// dependency edges when top-level keys and dependency tables are plain
+/// unescaped strings. Returns `false` without mutating `sink` when the
+/// `serde_json` fallback is required.
+fn try_scan_manifest_fast(manifest: &str, sink: &mut WorkspaceEdgeSink<'_>) -> bool {
+  let mut sc = JsonScanner::new(manifest);
+  sc.skip_ws();
+  if !sc.eat(b'{') {
+    return false;
+  }
+  sc.skip_ws();
+  let mut deps: Option<&str> = None;
+  let mut opt_deps: Option<&str> = None;
+  let mut dev_deps: Option<&str> = None;
+
+  if !sc.eat(b'}') {
+    loop {
+      let Some(key) = sc.plain_str() else {
+        return false;
+      };
+      sc.skip_ws();
+      if !sc.eat(b':') {
+        return false;
+      }
+      match key {
+        "dependencies" => match sc.dep_object_span() {
+          Some(raw) => deps = Some(raw),
+          None => return false,
+        },
+        "optionalDependencies" => match sc.dep_object_span() {
+          Some(raw) => opt_deps = Some(raw),
+          None => return false,
+        },
+        "devDependencies" => match sc.dep_object_span() {
+          Some(raw) => dev_deps = Some(raw),
+          None => return false,
+        },
+        _ => {
+          if sc.skip_value(1).is_none() {
+            return false;
+          }
+        }
+      }
+      sc.skip_ws();
+      if sc.eat(b',') {
+        sc.skip_ws();
+        continue;
+      }
+      if !sc.eat(b'}') {
+        return false;
+      }
+      break;
+    }
+  }
+
+  sc.skip_ws();
+  if sc.pos != sc.bytes.len() {
+    return false;
+  }
+
+  for block in [deps, opt_deps, dev_deps].into_iter().flatten() {
+    emit_validated_dep_object(block, sink);
+  }
+  true
+}
+
+/// Full `serde_json` fallback handling string escape sequences, duplicate keys
 /// that overwrite invalid values, and exact diagnostic formatting.
 fn extract_workspace_edges_serde(
   manifest: &str,
@@ -262,6 +669,7 @@ impl<'de> serde::Deserialize<'de> for ManifestFields<'de> {
 mod tests {
   use super::*;
   use crate::options::ParseOptions;
+  use crate::workspace::StagedEdges;
   use crate::workspace::tests::{names, source};
   use std::path::Path;
 
@@ -361,6 +769,60 @@ mod tests {
   }
 
   #[test]
+  fn fast_manifest_scanner_handles_escaped_ignored_fields_without_serde_fallback() {
+    let src = source("");
+    let fast_manifest = r#"{
+      "name": "@scope/app",
+      "private": true,
+      "version": "0.0.0",
+      "description": "Line 1\nLine 2\t\"quoted\" \\ \/ \b \f \r",
+      "scripts": {
+        "build": "node -e \"console.log('hi\\\\there')\" && tsc",
+        "escaped\"key": "echo \"ok\""
+      },
+      "description": "Fast lockfile hydration — café naïve résumé über straße",
+      "config": {"port": 8080, "ratio": -0.25, "zero": 0, "emptyObj": {}, "emptyArr": [], "list": [true, false, null, "plain"]},
+      "devDependencies": {"shared": "workspace:.", "dev": "workspace:packages/dev"},
+      "dependencies": {"shared": "workspace:^", "kept": "workspace:*", "removed": "workspace:*"},
+      "dependencies": {"shared": "workspace:~", "kept": "workspace:*", "removed": "workspace:*"},
+      "optionalDependencies": {"shared": "npm:1", "removed": "npm:2"}
+    }"#;
+    let mut staged = StagedEdges::default();
+    assert!(
+      try_scan_manifest_fast(fast_manifest, &mut WorkspaceEdgeSink { edges: &mut staged }),
+      "single-byte escapes in scripts/description must stay on the fast scanner"
+    );
+
+    let unicode_script =
+      r#"{"scripts":{"build":"\u006eode"},"dependencies":{"local":"workspace:^"}}"#;
+    let mut staged_unicode = StagedEdges::default();
+    assert!(
+      !try_scan_manifest_fast(
+        unicode_script,
+        &mut WorkspaceEdgeSink {
+          edges: &mut staged_unicode,
+        }
+      ),
+      "unicode escapes must defer to serde_json"
+    );
+
+    let map = BTreeMap::from([("packages/app", fast_manifest)]);
+    let hydrated = ParseOptions::extended()
+      .parse(&src)
+      .unwrap()
+      .with_workspace_manifests(&map)
+      .unwrap();
+    assert_eq!(
+      names(&hydrated),
+      [
+        ("dev".into(), "workspace:packages/dev".into()),
+        ("kept".into(), "workspace:*".into()),
+        ("shared".into(), "workspace:.".into()),
+      ]
+    );
+  }
+
+  #[test]
   fn overwritten_invalid_manifest_values_match_json_object_semantics() {
     let src = source("");
     let provider = BTreeMap::from([(
@@ -400,6 +862,7 @@ mod tests {
       r#"{"a": 01}"#,
       r#"{"a": 1.} "#,
       r#"{"a": 1} trailing"#,
+      r#"{"scripts": {"bad": "\x"}}"#,
       r#"{"dependencies":[]}"#,
       r#"{"optionalDependencies":{"bad":42}}"#,
       r#"{"devDependencies":null}"#,
