@@ -26,7 +26,7 @@ fn seeds() -> u64 {
 #[test]
 fn generated_lockfiles_match_sequential() {
   for seed in 0..seeds() {
-    let entries = 1 + (seed as usize * 7) % 40;
+    let entries = 1 + (usize::try_from(seed % 40).expect("remainder fits usize") * 7) % 40;
     let (text, _) = generate(seed, Target::Entries(entries), &Profile::default());
     berry::parse(&text).expect("generated lockfile should parse");
     assert_robust(&format!("seed {seed} entries {entries}"), &text);

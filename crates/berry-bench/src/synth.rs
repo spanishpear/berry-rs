@@ -83,7 +83,7 @@ impl Rng {
   #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
   pub fn geometric(&mut self, p: f64) -> usize {
     let u = 1.0 - self.unit();
-    (u.ln() / (1.0 - p).ln()).floor() as usize + 1
+    u.log(1.0 - p).floor() as usize + 1
   }
 
   /// Pareto-distributed value with the given minimum and shape.
@@ -266,12 +266,14 @@ impl Version {
   fn random(rng: &mut Rng) -> Self {
     let major = match rng.weighted(&[0.25, 0.55, 0.20]) {
       0 => 0,
-      1 => rng.range(1, 9) as u32,
-      _ => rng.range(10, 40) as u32,
+      1 => u32::try_from(rng.range(1, 9)).unwrap_or(u32::MAX),
+      _ => u32::try_from(rng.range(10, 40)).unwrap_or(u32::MAX),
     };
-    let minor = rng.skewed(30, 1.6) as u32;
-    let patch = rng.skewed(40, 1.6) as u32;
-    let pre = rng.chance(0.004).then(|| rng.range(0, 12) as u32);
+    let minor = u32::try_from(rng.skewed(30, 1.6)).unwrap_or(u32::MAX);
+    let patch = u32::try_from(rng.skewed(40, 1.6)).unwrap_or(u32::MAX);
+    let pre = rng
+      .chance(0.004)
+      .then(|| u32::try_from(rng.range(0, 12)).unwrap_or(u32::MAX));
     Self {
       major,
       minor,
@@ -281,10 +283,10 @@ impl Version {
   }
 
   fn text(self) -> String {
-    match self.pre {
-      Some(n) => format!("{}.{}.{}-rc.{n}", self.major, self.minor, self.patch),
-      None => format!("{}.{}.{}", self.major, self.minor, self.patch),
-    }
+    self.pre.map_or_else(
+      || format!("{}.{}.{}", self.major, self.minor, self.patch),
+      |n| format!("{}.{}.{}-rc.{n}", self.major, self.minor, self.patch),
+    )
   }
 
   /// A semver range that this version satisfies (not the exact version).
@@ -300,7 +302,13 @@ impl Version {
       6 => format!(">={ma}.{}.{}", rng.below(mi as usize + 1), 0),
       7 => format!("^{}.0.0 || ^{ma}.0.0", ma.saturating_sub(1)),
       9 => (0..rng.range(6, 14))
-        .map(|i| format!("^{}.{}.0", ma.saturating_sub(i as u32), mi))
+        .map(|i| {
+          format!(
+            "^{}.{}.0",
+            ma.saturating_sub(u32::try_from(i).unwrap_or(u32::MAX)),
+            mi
+          )
+        })
         .collect::<Vec<_>>()
         .join(" || "),
       _ => format!(
@@ -391,6 +399,7 @@ fn fake_hash(rng: &mut Rng, hex_len: usize) -> String {
 }
 
 /// Pass 1: decide kinds, names, versions and descriptor ranges.
+#[allow(clippy::too_many_lines)] // Preserve the deterministic RNG ordering across entry kinds.
 fn build_skeletons(rng: &mut Rng, p: &Profile, entries: usize) -> Vec<Skeleton> {
   #[allow(
     clippy::cast_precision_loss,

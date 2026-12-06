@@ -159,7 +159,7 @@ fn benchmark_memory_usage(c: &mut Criterion) {
   for fixture_name in fixtures {
     let fixture = load_fixture(fixture_name);
 
-    group.bench_function(format!("memory_{}", fixture_name.replace(".", "_")), |b| {
+    group.bench_function(format!("memory_{}", fixture_name.replace('.', "_")), |b| {
       b.iter_custom(|iters| {
         let mut total_duration = std::time::Duration::ZERO;
 
@@ -332,7 +332,7 @@ fn benchmark_all_fixtures(c: &mut Criterion) {
       let entry = entry.ok()?;
       let path = entry.path();
       if path.extension()?.to_str()? == "lock" {
-        path.file_name()?.to_str().map(|s| s.to_string())
+        path.file_name()?.to_str().map(ToString::to_string)
       } else {
         None
       }
@@ -343,7 +343,7 @@ fn benchmark_all_fixtures(c: &mut Criterion) {
 
   for fixture_name in fixtures {
     let fixture = load_fixture(&fixture_name);
-    let label = fixture_name.replace(['.', '-'], "_").to_string();
+    let label = fixture_name.replace(['.', '-'], "_");
     group.bench_function(label, |b| {
       b.iter(|| {
         let result = berry::parse(black_box(&fixture));

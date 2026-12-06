@@ -9,16 +9,18 @@ version.workspace    = true
 publish = false
 
 [dependencies]
-berry        = { workspace = true }
-berry-test   = { workspace = true }
-clap         = { workspace = true }
-criterion    = { workspace = true }
-memory-stats = { workspace = true }
+clap = { workspace = true }
 
 [[bench]]
 harness = false
 name    = "parser_benchmarks"
 
 [dev-dependencies]
-criterion = { workspace = true }
-rayon     = { workspace = true }
+berry        = { workspace = true }
+berry-test   = { workspace = true }
+criterion    = { workspace = true }
+memory-stats = { workspace = true }
+rayon        = { workspace = true }
+
+[lints]
+workspace = true

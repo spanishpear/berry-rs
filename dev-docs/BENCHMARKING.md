@@ -107,7 +107,7 @@ cargo run --release -p berry-bench-bin --bin berry-parse-bench -- path/to/yarn.l
 # allocation counts (counting global allocator; separate feature so timings are unaffected)
 cargo run --release -p berry-bench-bin --features alloc-count --bin berry-parse-bench -- path/to/yarn.lock --alloc
 
-# timings under mimalloc (v3, the allocator of afm-tools); measurement only, not a library feature
+# timings under mimalloc (v3); measurement only, not a library feature
 cargo run --release -p berry-bench-bin --features mimalloc --bin berry-parse-bench -- path/to/yarn.lock
 ```
 

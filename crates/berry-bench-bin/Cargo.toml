@@ -23,7 +23,7 @@ serde_json   = { workspace = true }
 # count / bytes / peak live heap per parse). Off by default so timings are
 # not perturbed.
 alloc-count = []
-# Measurement only: use mimalloc (v3, as afm-tools does) as the global
+# Measurement only: use mimalloc (v3) as the global
 # allocator of the bench binaries, to time the parse and drop under the
 # consumer's allocator. Not a feature of the library.
 mimalloc = ["dep:mimalloc"]

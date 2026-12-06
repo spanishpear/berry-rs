@@ -142,7 +142,7 @@ pub fn write(out: &mut impl Write, lockfile: &Lockfile<'_>) -> io::Result<()> {
   Ok(())
 }
 
-/// [`write`] into a `String`.
+/// [`write()`] into a `String`.
 #[must_use]
 pub fn to_string(lockfile: &Lockfile<'_>) -> String {
   let mut buf = Vec::new();

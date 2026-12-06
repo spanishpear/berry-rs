@@ -11,7 +11,7 @@
 //! never touched. Reading a window back is the one `unsafe` operation
 //! ([`assume_init`]); it is sound by the invariant on [`Win`].
 
-use crate::scan::{EntryRec, NameRange, PackedMeta, Span};
+use crate::scan::{EntryRec, GraphRec, NameRange, PackedMeta, Span, VirtualRec};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -125,7 +125,10 @@ impl<T: Copy> Drop for Table<'_, T> {
   }
 }
 
-/// Defines the per-kind structs, so that the seven kinds are listed once.
+/// Number of tables in each segment.
+pub const TABLES: usize = 11;
+
+/// Defines the per-kind structs, so that the eleven kinds are listed once.
 macro_rules! tables {
   ($($name:ident: $t:ty),* $(,)?) => {
     /// The tables of one segment while it is scanned.
@@ -226,7 +229,7 @@ macro_rules! tables {
       /// Make every slab hold at least `want` elements and start placing
       /// windows from offset 0. A failed allocation leaves the slab empty:
       /// its tables spill.
-      pub fn begin(&mut self, want: [usize; 7]) {
+      pub fn begin(&mut self, want: [usize; TABLES]) {
         let [$($name),*] = want;
         if self.epoch == 0 || $(self.$name.0.len() < $name)||* {
           $(if self.$name.0.len() < $name {
@@ -238,7 +241,7 @@ macro_rules! tables {
       }
 
       /// Give `tabs` the next windows of up to `want` elements per kind.
-      pub fn place(&mut self, tabs: &mut SegTabs, want: [usize; 7]) {
+      pub fn place(&mut self, tabs: &mut SegTabs, want: [usize; TABLES]) {
         let [$($name),*] = want;
         tabs.epoch = self.epoch;
         $({
@@ -299,6 +302,10 @@ tables! {
   bins: NameRange,
   dmeta: (Span, PackedMeta),
   pmeta: (Span, PackedMeta),
+  odescs: NameRange,
+  overrides: NameRange,
+  virts: VirtualRec,
+  graphs: GraphRec,
 }
 
 /// One kind's buffer, never initialized as a whole (see [`Win`]).
@@ -342,8 +349,13 @@ impl<T> Slab<T> {
 /// Large lockfiles average about 900 bytes per entry, but their densest
 /// chunks have 260, and one dependency line per 41 to 70 bytes. Unused
 /// capacity is never touched, so these bounds are generous.
-pub const fn wanted(bytes: usize) -> [usize; 7] {
+pub const fn wanted(bytes: usize, graph: bool) -> [usize; TABLES] {
   let entries = bytes / 192 + 16;
+  let (odescs, overrides, virts, graphs) = if graph {
+    (bytes / 128 + 16, bytes / 24 + 16, bytes / 64 + 16, entries)
+  } else {
+    (0, 0, 0, 0)
+  };
   [
     entries,
     entries * 2 + bytes / 256 + 64,
@@ -352,12 +364,28 @@ pub const fn wanted(bytes: usize) -> [usize; 7] {
     bytes / 256 + 16,
     bytes / 256 + 16,
     bytes / 256 + 16,
+    odescs,
+    overrides,
+    virts,
+    graphs,
   ]
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn graph_capacity_covers_small_and_dense_entries_without_standard_overhead() {
+    for bytes in [0, 1, 120, 255, 4_000] {
+      let normal = wanted(bytes, false);
+      let graph = wanted(bytes, true);
+      assert_eq!(&normal[7..], &[0; 4]);
+      assert_eq!(&normal[..7], &graph[..7]);
+      assert_eq!(graph[10], graph[0]);
+      assert!(graph[7..].iter().all(|&capacity| capacity >= 16));
+    }
+  }
 
   fn rec(i: u32) -> NameRange {
     NameRange {
@@ -374,9 +402,9 @@ mod tests {
   fn windows_fill_spill_and_read_back() {
     let mut slabs = Slabs::default();
     let mut segs: Vec<SegTabs> = (0..3).map(|_| SegTabs::default()).collect();
-    slabs.begin([0, 0, 6, 0, 0, 0, 0]);
+    slabs.begin([0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0]);
     for s in &mut segs {
-      slabs.place(s, [0, 0, 2, 0, 0, 0, 0]);
+      slabs.place(s, [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
     {
       let (a, rest) = slabs.wins().split_at(&segs[1]);
@@ -404,36 +432,36 @@ mod tests {
     assert_eq!(names(slabs.deps(&segs[1])), [30]);
     assert_eq!(segs[1].spills(), 0);
     // A new layout in a larger slab invalidates the old placement.
-    slabs.begin([0, 0, 100, 0, 0, 0, 0]);
+    slabs.begin([0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut fresh = SegTabs::default();
-    slabs.place(&mut fresh, [0, 0, 100, 0, 0, 0, 0]);
-    assert!(slabs.deps(&segs[0]).is_empty());
-    assert!(slabs.deps(&fresh).is_empty());
+    slabs.place(&mut fresh, [0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(slabs.deps(&segs[0]), []);
+    assert_eq!(slabs.deps(&fresh), []);
   }
 
   #[test]
   fn foreign_or_mismatched_windows_are_not_used() {
     let mut a = Slabs::default();
     let mut b = Slabs::default();
-    a.begin([0, 0, 4, 0, 0, 0, 0]);
-    b.begin([0, 0, 4, 0, 0, 0, 0]);
+    a.begin([0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+    b.begin([0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut t = SegTabs::default();
-    a.place(&mut t, [0, 0, 4, 0, 0, 0, 0]);
+    a.place(&mut t, [0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
     t.open(b.wins()).deps.push(rec(7));
     assert_eq!(t.spills(), 1);
     assert_eq!(names(a.deps(&t)), [7]);
-    a.place(&mut t, [0, 0, 4, 0, 0, 0, 0]);
+    a.place(&mut t, [0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(t.spills(), 0);
-    assert!(b.deps(&t).is_empty());
+    assert_eq!(b.deps(&t), []);
   }
 
   #[test]
   fn exhausted_or_failed_slabs_give_empty_windows() {
     let mut slabs = Slabs::default();
-    slabs.begin([0, 0, 3, 0, 0, 0, 0]);
+    slabs.begin([0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
     let (mut first, mut second) = (SegTabs::default(), SegTabs::default());
-    slabs.place(&mut first, [0, 0, 3, 0, 0, 0, 0]);
-    slabs.place(&mut second, [0, 0, 3, 0, 0, 0, 0]);
+    slabs.place(&mut first, [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+    slabs.place(&mut second, [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
     {
       let (w1, w2) = slabs.wins().split_at(&second);
       let (mut i1, mut i2) = (first.open(w1), second.open(w2));
@@ -443,9 +471,9 @@ mod tests {
     assert_eq!((first.spills(), second.spills()), (0, 1));
     assert_eq!(names(slabs.deps(&second)), [2]);
     let mut big = Slabs::default();
-    big.begin([0, 0, usize::MAX / 2, 0, 0, 0, 0]);
+    big.begin([0, 0, usize::MAX / 2, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut t = SegTabs::default();
-    big.place(&mut t, [0, 0, 10, 0, 0, 0, 0]);
+    big.place(&mut t, [0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0]);
     {
       let w = big.wins_for(&t);
       t.open(w).deps.push(rec(3));

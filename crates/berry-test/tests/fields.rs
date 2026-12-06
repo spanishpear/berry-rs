@@ -42,7 +42,7 @@ __metadata:
 #[test]
 fn every_field_of_a_full_entry_is_parsed() {
   let lf = berry::parse(FULL).expect("parse");
-  assert!(lf.remaining().trim().is_empty());
+  assert_eq!(lf.remaining().trim(), "");
   assert_eq!(lf.metadata().version, "8");
   assert_eq!(lf.metadata().cache_key, "10c0");
   assert_eq!(lf.len(), 2);
@@ -89,7 +89,7 @@ fn every_field_of_a_full_entry_is_parsed() {
   assert_eq!(w.link_type(), LinkType::Soft);
   assert_eq!(w.language_name(), "unknown");
   assert_eq!(w.checksum(), None);
-  assert!(w.dependencies().is_empty());
+  assert_eq!(w.dependencies().len(), 0);
   assert!(w.dependencies().last_wins().next().is_none());
 }
 

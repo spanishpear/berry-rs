@@ -31,7 +31,7 @@ struct Args {
   #[arg(long, default_value_t = 0x00BE_FF11)]
   seed: u64,
 
-  /// Output path (default: <workspace>/target/bench-fixtures/large-24mb.yarn.lock)
+  /// Output path (default: `<workspace>/target/bench-fixtures/large-24mb.yarn.lock`)
   #[arg(short, long)]
   output: Option<PathBuf>,
 }

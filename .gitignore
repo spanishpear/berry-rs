@@ -136,5 +136,4 @@ npm/
 
 profile.json.gz
 
-fixtures/*afm*.lock
 .bench

@@ -34,7 +34,7 @@ fn several_seeds_parse_fully() {
 fn byte_target_variant_parses_fully() {
   let (text, summary) = generate(3, Target::Bytes(2_000_000), &Profile::default());
   let lockfile = berry::parse(&text).expect("parse");
-  assert!(lockfile.remaining().trim().is_empty());
+  assert_eq!(lockfile.remaining().trim(), "");
   assert_eq!(lockfile.len(), summary.entries);
 }
 
@@ -44,7 +44,10 @@ fn chunked_and_parallel_parses_of_a_large_generated_lockfile_match_sequential() 
   let want = berry::__parse_chunked(&text, usize::MAX);
   let dump = berry_test::canonical::to_string(want.as_ref().expect("parse"));
   let got = berry::parse(&text);
-  assert!(berry_test::canonical::to_string(got.as_ref().unwrap()) == dump);
+  assert_eq!(
+    berry_test::canonical::to_string(got.as_ref().unwrap()),
+    dump
+  );
   for threads in [1, 2, 7, 32] {
     let pool = rayon::ThreadPoolBuilder::new()
       .num_threads(threads)

@@ -9,6 +9,7 @@
 
 use berry::Buffers;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 struct Counting;
@@ -110,10 +111,7 @@ fn parallel_parse_allocations(src: &str) {
   let ((allocs, reallocs), lockfile) = count(|| berry::parse(src).unwrap());
   assert_eq!(lockfile.__segments(), k);
   assert_eq!(lockfile.__spills(), 0, "no chunk outgrew its windows");
-  assert!(
-    allocs <= 1 + 7,
-    "fresh parallel parse: {allocs} allocations for {k} chunks"
-  );
+  assert_eq!(allocs, 8, "fresh parallel parse: {k} chunks");
   assert_eq!(reallocs, 0, "fresh parallel parse: {k} chunks");
   drop(lockfile);
 
@@ -143,10 +141,7 @@ fn allocation_counts() {
     // A fresh parse: the segment list and the seven table buffers, none of
     // which grows.
     let ((allocs, reallocs), lockfile) = count(|| berry::parse(&src).unwrap());
-    assert!(
-      allocs <= 1 + 7,
-      "{name}: fresh parse made {allocs} allocations"
-    );
+    assert_eq!(allocs, 8, "{name}: fresh parse");
     assert_eq!(reallocs, 0, "{name}: fresh parse reallocated");
     drop(lockfile);
   }
@@ -154,5 +149,43 @@ fn allocation_counts() {
   parallel_parse_allocations(&large(&fixtures()));
   let small = format!("{HEAD}\"a@npm:1\":\n  version: 1\n");
   let ((allocs, _), _) = count(|| berry::parse(&small).unwrap());
-  assert!(allocs <= 1 + 7, "small parse: {allocs} allocations");
+  assert_eq!(allocs, 8, "small parse");
+
+  let graph = format!(
+    "{}{}",
+    HEAD.replace(
+      "  cacheKey: 10\n\n",
+      "  cacheKey: 10\n  instanceGraph: 1\n\n"
+    ),
+    "\"app@workspace:packages/app\":\n  originalDescriptors:\n    - \"app@workspace:packages/app\"\n  dependencyOverrides:\n    dep: \"virtual:peer-one\"\n  virtuals:\n    peer-one:\n      dep: \"dep@npm:1.0.0\"\n"
+  );
+  assert!(graph.len() - graph.find("\"app@workspace").unwrap() < 256);
+  let options = berry::ParseOptions::extended();
+  let lockfile = options.parse(&graph).unwrap();
+  assert_eq!(lockfile.__spills(), 0);
+  drop(lockfile);
+  let ((allocs, reallocs), lockfile) = count(|| options.parse(&graph).unwrap());
+  assert_eq!((allocs, reallocs), (12, 0), "fresh graph parse");
+  assert_eq!(lockfile.__spills(), 0);
+  drop(lockfile);
+  let mut buffers = Buffers::new();
+  buffers = options
+    .parse_with(&graph, &mut buffers)
+    .unwrap()
+    .into_buffers();
+  let ((allocs, reallocs), lockfile) = count(|| options.parse_with(&graph, &mut buffers).unwrap());
+  assert_eq!((allocs, reallocs), (0, 0), "recycled graph parse");
+  assert_eq!(lockfile.__spills(), 0);
+
+  let mut dense = HEAD.replace("  cacheKey: 10\n", "  cacheKey: 10\n  instanceGraph: 1\n");
+  for i in 0..20 {
+    writeln!(
+      dense,
+      "app{i}@npm:1:\n  originalDescriptors:\n    - app{i}@npm:^1\n  virtuals:\n    peer{i}: {{}}\n"
+    )
+    .unwrap();
+  }
+  let lf = options.parse(&dense).unwrap();
+  assert_eq!(lf.len(), 20);
+  assert_eq!(lf.__spills(), 0, "one graph row per compact entry");
 }

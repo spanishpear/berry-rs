@@ -10,6 +10,7 @@ use napi_derive::napi;
 /// Parse a lockfile and return its number of package entries. Throws on
 /// invalid UTF-8 and on parse errors (with line and column).
 #[napi]
+#[allow(clippy::needless_pass_by_value)] // The N-API boundary owns its decoded buffer.
 pub fn parse(file_contents: Buffer) -> napi::Result<u32> {
   let lockfile = berry::parse_bytes(&file_contents).map_err(|e| {
     // The text before the error offset is valid, so line and column are exact.
@@ -22,6 +23,7 @@ pub fn parse(file_contents: Buffer) -> napi::Result<u32> {
 /// of package entries. Throws on I/O errors and on parse errors
 /// (`path:line:column: message`).
 #[napi]
+#[allow(clippy::needless_pass_by_value)] // The N-API boundary owns its decoded string.
 pub fn parse_file(path: String) -> napi::Result<u32> {
   let lockfile = berry::parse_file(&path).map_err(|e| napi::Error::from_reason(e.to_string()))?;
   Ok(u32::try_from(lockfile.len()).unwrap_or(u32::MAX))
