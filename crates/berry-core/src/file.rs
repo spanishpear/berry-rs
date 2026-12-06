@@ -10,7 +10,7 @@ use crate::error::{Error, ErrorKind};
 use crate::lockfile::{Buffers, Lockfile, Source};
 use crate::options::ParseOptions;
 use crate::pipeline::{Plan, auto_chunks};
-use crate::scan::MAX_INPUT_LEN;
+use crate::record::MAX_INPUT_LEN;
 use crate::utf8;
 use memmap2::{Advice, Mmap};
 use rayon::prelude::*;

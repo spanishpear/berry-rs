@@ -12,9 +12,8 @@
 
 use crate::graph::{Overrides, Virtuals};
 use crate::ident::{Descriptor, Ident, Locator};
-use crate::scan::{
-  EntryRec, GraphRec, META_BUILT, META_OPTIONAL, META_UNPLUGGED, NameRange, PackedMeta, Range32,
-  Span, Text, unpack_meta,
+use crate::record::{
+  EntryRec, ExtrasRec, GraphRec, Language, MetaField, MetaRec, NameRange, PackedMeta, Text,
 };
 use crate::table::{SegTabs, Slabs};
 use std::fmt;
@@ -49,46 +48,34 @@ impl TryFrom<&str> for LinkType {
 /// ([Manifest.ts](https://github.com/yarnpkg/berry/blob/master/packages/yarnpkg-core/sources/Manifest.ts#L19)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DependencyMeta {
+  /// Whether build scripts are enabled for this dependency.
   pub built: Option<bool>,
+  /// Whether installation failure is non-fatal for this dependency.
   pub optional: Option<bool>,
+  /// Whether `PnP` unplugs this package onto disk.
   pub unplugged: Option<bool>,
 }
 
 /// One `peerDependenciesMeta` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PeerDependencyMeta {
+  /// Whether the peer dependency is optional.
   pub optional: bool,
-}
-
-#[inline]
-fn table<T>(v: &[T], r: Range32) -> &[T] {
-  v.get(r.0 as usize..r.1 as usize).unwrap_or(&[])
-}
-
-#[inline]
-fn descriptor<'l>(src: Text<'l>, d: &NameRange) -> Descriptor<'l> {
-  let s = d.name.start as usize;
-  let e = (d.range.start + d.range.len) as usize;
-  Descriptor::from_text(
-    src.slice(s, e),
-    d.name.len,
-    d.range.start.saturating_sub(d.name.start),
-  )
 }
 
 #[inline]
 fn dependency_meta(m: PackedMeta) -> DependencyMeta {
   DependencyMeta {
-    built: unpack_meta(m, META_BUILT),
-    optional: unpack_meta(m, META_OPTIONAL),
-    unplugged: unpack_meta(m, META_UNPLUGGED),
+    built: m.get(MetaField::Built),
+    optional: m.get(MetaField::Optional),
+    unplugged: m.get(MetaField::Unplugged),
   }
 }
 
 #[inline]
 fn peer_dependency_meta(m: PackedMeta) -> PeerDependencyMeta {
   PeerDependencyMeta {
-    optional: unpack_meta(m, META_OPTIONAL) == Some(true),
+    optional: m.get(MetaField::Optional) == Some(true),
   }
 }
 
@@ -124,18 +111,22 @@ impl<'l> EntryView<'l> {
   pub fn descriptors(&self) -> Descriptors<'l> {
     Descriptors {
       src: self.src,
-      items: table(self.slabs.descs(self.tabs), self.rec.descs),
+      items: self.rec.descs.slice(self.slabs.descs(self.tabs)),
     }
   }
 
+  /// Borrow this entry's cold [`ExtrasRec`], when present.
+  #[inline]
+  fn extras(&self) -> Option<&ExtrasRec> {
+    self.rec.extras.get(self.slabs.extras(self.tabs))
+  }
+
+  /// Resolve this entry's [`GraphRec`], defaulting to [`GraphRec::EMPTY`].
   #[inline]
   fn graph(&self) -> GraphRec {
-    self
-      .slabs
-      .graphs(self.tabs)
-      .get(self.rec.graph as usize)
-      .copied()
-      .unwrap_or(GraphRec::EMPTY)
+    self.extras().map_or(GraphRec::EMPTY, |extras| {
+      extras.graph.get(self.slabs.graphs(self.tabs))
+    })
   }
 
   /// Original descriptors from the embedded instance graph, in source order.
@@ -144,10 +135,10 @@ impl<'l> EntryView<'l> {
   pub fn original_descriptors(&self) -> Descriptors<'l> {
     Descriptors {
       src: self.src,
-      items: table(
-        self.slabs.odescs(self.tabs),
-        self.graph().original_descriptors,
-      ),
+      items: self
+        .graph()
+        .original_descriptors
+        .slice(self.slabs.odescs(self.tabs)),
     }
   }
 
@@ -157,7 +148,10 @@ impl<'l> EntryView<'l> {
   pub fn dependency_overrides(&self) -> Overrides<'l> {
     Overrides::new(
       self.src,
-      table(self.slabs.overrides(self.tabs), self.graph().overrides),
+      self
+        .graph()
+        .overrides
+        .slice(self.slabs.overrides(self.tabs)),
     )
   }
 
@@ -168,7 +162,7 @@ impl<'l> EntryView<'l> {
     Virtuals::new(
       self.src,
       self.slabs.overrides(self.tabs),
-      table(self.slabs.virts(self.tabs), self.graph().virtuals),
+      self.graph().virtuals.slice(self.slabs.virts(self.tabs)),
     )
   }
 
@@ -199,14 +193,21 @@ impl<'l> EntryView<'l> {
   #[inline]
   #[must_use]
   pub fn language_name(&self) -> &'l str {
-    self.rec.language.opt(self.src).unwrap_or("unknown")
+    match self.rec.flags.language() {
+      Language::Unknown => "unknown",
+      Language::Node => "node",
+      Language::Custom => self
+        .extras()
+        .and_then(|extras| extras.language.opt(self.src))
+        .unwrap_or("unknown"),
+    }
   }
 
   /// `linkType` (`Hard` if absent).
   #[inline]
   #[must_use]
   pub const fn link_type(&self) -> LinkType {
-    if self.rec.link_soft {
+    if self.rec.flags.is_link_soft() {
       LinkType::Soft
     } else {
       LinkType::Hard
@@ -224,7 +225,7 @@ impl<'l> EntryView<'l> {
   #[inline]
   #[must_use]
   pub fn conditions(&self) -> Option<&'l str> {
-    self.rec.conditions.opt(self.src)
+    self.extras()?.conditions.opt(self.src)
   }
 
   /// `dependencies` lines, in source order.
@@ -233,7 +234,7 @@ impl<'l> EntryView<'l> {
   pub fn dependencies(&self) -> Dependencies<'l> {
     Dependencies {
       src: self.src,
-      items: table(self.slabs.deps(self.tabs), self.rec.deps),
+      items: self.rec.deps.slice(self.slabs.deps(self.tabs)),
     }
   }
 
@@ -241,9 +242,12 @@ impl<'l> EntryView<'l> {
   #[inline]
   #[must_use]
   pub fn peer_dependencies(&self) -> Dependencies<'l> {
+    let items = self.extras().map_or(&[][..], |extras| {
+      extras.peers.slice(self.slabs.peers(self.tabs))
+    });
     Dependencies {
       src: self.src,
-      items: table(self.slabs.peers(self.tabs), self.rec.peers),
+      items,
     }
   }
 
@@ -251,9 +255,12 @@ impl<'l> EntryView<'l> {
   #[inline]
   #[must_use]
   pub fn bin(&self) -> Bins<'l> {
+    let items = self.extras().map_or(&[][..], |extras| {
+      extras.bins.slice(self.slabs.bins(self.tabs))
+    });
     Bins {
       src: self.src,
-      items: table(self.slabs.bins(self.tabs), self.rec.bins),
+      items,
     }
   }
 
@@ -261,9 +268,12 @@ impl<'l> EntryView<'l> {
   #[inline]
   #[must_use]
   pub fn dependencies_meta(&self) -> DependenciesMeta<'l> {
+    let items = self.extras().map_or(&[][..], |extras| {
+      extras.dmeta.slice(self.slabs.dmeta(self.tabs))
+    });
     DependenciesMeta {
       src: self.src,
-      items: table(self.slabs.dmeta(self.tabs), self.rec.dmeta),
+      items,
     }
   }
 
@@ -271,9 +281,12 @@ impl<'l> EntryView<'l> {
   #[inline]
   #[must_use]
   pub fn peer_dependencies_meta(&self) -> PeerDependenciesMeta<'l> {
+    let items = self.extras().map_or(&[][..], |extras| {
+      extras.pmeta.slice(self.slabs.pmeta(self.tabs))
+    });
     PeerDependenciesMeta {
       src: self.src,
-      items: table(self.slabs.pmeta(self.tabs), self.rec.pmeta),
+      items,
     }
   }
 }
@@ -421,7 +434,7 @@ list_view!(
   DescriptorIter,
   NameRange,
   Descriptor<'l>,
-  |src, d| descriptor(src, d)
+  |src, d| d.descriptor(src)
 );
 
 list_view!(
@@ -432,7 +445,7 @@ list_view!(
   DependencyIter,
   NameRange,
   Descriptor<'l>,
-  |src, d| descriptor(src, d)
+  |src, d| d.descriptor(src)
 );
 
 list_view!(
@@ -449,9 +462,9 @@ list_view!(
   /// order.
   DependenciesMeta,
   DependencyMetaIter,
-  (Span, PackedMeta),
+  MetaRec,
   (Ident<'l>, DependencyMeta),
-  |src, m| (Ident::new(m.0.get(src)), dependency_meta(m.1))
+  |src, m| (Ident::new(m.name.get(src)), dependency_meta(m.meta))
 );
 
 list_view!(
@@ -459,9 +472,9 @@ list_view!(
   /// in source order.
   PeerDependenciesMeta,
   PeerDependencyMetaIter,
-  (Span, PackedMeta),
+  MetaRec,
   (Ident<'l>, PeerDependencyMeta),
-  |src, m| (Ident::new(m.0.get(src)), peer_dependency_meta(m.1))
+  |src, m| (Ident::new(m.name.get(src)), peer_dependency_meta(m.meta))
 );
 
 impl<'l> Descriptors<'l> {
@@ -469,7 +482,7 @@ impl<'l> Descriptors<'l> {
   #[inline]
   #[must_use]
   pub fn get(&self, i: usize) -> Option<Descriptor<'l>> {
-    self.items.get(i).map(|d| descriptor(self.src, d))
+    self.items.get(i).map(|d| d.descriptor(self.src))
   }
 
   /// The first descriptor (every parsed entry has at least one).
@@ -499,8 +512,8 @@ impl<'l> Dependencies<'l> {
       .items
       .iter()
       .rev()
-      .find(|d| self.name(d) == name)
-      .map(|d| descriptor(self.src, d))
+      .find(|d| d.name.eq_str(self.src, name))
+      .map(|d| d.descriptor(self.src))
   }
 
   /// Each name once, with its last value (exactly the items berry 0.6 kept in
@@ -531,7 +544,7 @@ impl<'l> Bins<'l> {
       .items
       .iter()
       .rev()
-      .find(|b| b.name.get(self.src) == name)
+      .find(|b| b.name.eq_str(self.src, name))
       .map(|b| b.range.get(self.src))
   }
 }
@@ -545,8 +558,8 @@ impl DependenciesMeta<'_> {
       .items
       .iter()
       .rev()
-      .find(|m| m.0.get(self.src) == name)
-      .map(|m| dependency_meta(m.1))
+      .find(|m| m.name.eq_str(self.src, name))
+      .map(|m| dependency_meta(m.meta))
   }
 }
 
@@ -559,8 +572,8 @@ impl PeerDependenciesMeta<'_> {
       .items
       .iter()
       .rev()
-      .find(|m| m.0.get(self.src) == name)
-      .map(|m| peer_dependency_meta(m.1))
+      .find(|m| m.name.eq_str(self.src, name))
+      .map(|m| peer_dependency_meta(m.meta))
   }
 }
 
@@ -610,7 +623,7 @@ impl<'l> Iterator for LastWins<'l> {
       let i = self.pos;
       self.pos += 1;
       if self.keep.as_ref().is_none_or(|k| k[i]) {
-        return Some(descriptor(self.deps.src, &self.deps.items[i]));
+        return Some(self.deps.items[i].descriptor(self.deps.src));
       }
     }
     None
@@ -669,7 +682,7 @@ impl<'l> DependencyLookup<'l> {
       .lines
       .binary_search_by(|d| d.name.get(self.src).cmp(name))
       .ok()
-      .map(|i| descriptor(self.src, self.lines[i]))
+      .map(|i| self.lines[i].descriptor(self.src))
   }
 
   /// Number of distinct names.
@@ -686,7 +699,7 @@ impl<'l> DependencyLookup<'l> {
 
   /// The distinct dependencies, sorted by name (last occurrence of each).
   pub fn iter(&self) -> impl ExactSizeIterator<Item = Descriptor<'l>> + '_ {
-    self.lines.iter().map(|d| descriptor(self.src, d))
+    self.lines.iter().map(|d| d.descriptor(self.src))
   }
 }
 

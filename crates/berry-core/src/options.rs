@@ -317,7 +317,7 @@ impl ParseOptions {
     src: &'a [u8],
     buffers: &mut Buffers,
   ) -> Result<Lockfile<'a>, Error> {
-    if src.len() > scan::MAX_INPUT_LEN {
+    if src.len() > crate::record::MAX_INPUT_LEN {
       return Err(Error::new(ErrorKind::InputTooLarge, 0));
     }
     self.parse_with(utf8::validate(src)?, buffers)
@@ -372,8 +372,9 @@ impl ParseOptions {
   /// ```
   pub fn parse_preamble<'a>(&self, prefix: &'a str) -> Result<PreambleMetadata<'a>, Error> {
     let pre = scan::preamble(prefix, *self, true)?;
-    if !prefix[..pre.body].ends_with("\n\n") || prefix[pre.body..].starts_with([' ', '\t']) {
-      return Err(Error::new(ErrorKind::InvalidMetadata, pre.body));
+    let body = pre.body.as_usize();
+    if !prefix[..body].ends_with("\n\n") || prefix[body..].starts_with([' ', '\t']) {
+      return Err(Error::new(ErrorKind::InvalidMetadata, body));
     }
     Ok(PreambleMetadata {
       metadata: Metadata {
@@ -382,7 +383,7 @@ impl ParseOptions {
       },
       instance_graph: pre.instance_graph,
       compact: pre.compact,
-      body_offset: pre.body,
+      body_offset: body,
     })
   }
 }

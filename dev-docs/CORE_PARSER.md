@@ -46,12 +46,12 @@ crates/berry-core/src/
    sequential parse for every split, including the stop and error point.
 5. The per-chunk span tables ("segments") are the final storage of the
    returned `berry::Lockfile`; every accessor (`EntryView::dependencies()`,
-   `Descriptor::ident()`, ...) slices the source text on access. The seven
-   table kinds each have one buffer for the whole parse (`table.rs`), sized
-   from the chunk sizes and carved into one window per chunk, so a parse makes
-   8 allocations whatever the number of chunks, threads or entries, and none
-   with `parse_with` and recycled `Buffers`. A table that outgrows its window
-   moves to its own vector.
+   `Descriptor::ident()`, ...) slices the source text on access. The eight
+   standard table kinds each have one buffer for the whole parse (`table.rs`),
+   sized from the chunk sizes and carved into one window per chunk, so a parse
+   makes 9 allocations whatever the number of chunks, threads or entries, and
+   none with `parse_with` and recycled `Buffers`. A table that outgrows its
+   window moves to its own vector.
 
 Lists keep source order and duplicates; `Dependencies::get`, `Bins::get` and
 `Dependencies::last_wins` give the 0.6 (`HashMap`, last wins) semantics.

@@ -10,7 +10,8 @@
 
 use crate::error::{Error, ErrorKind};
 use crate::options::ParseOptions;
-use crate::scan::{self, MAX_INPUT_LEN, Outcome, Preamble, len32, scan_range};
+use crate::record::{ByteOffset, EntryIdx, MAX_INPUT_LEN};
+use crate::scan::{self, Outcome, Preamble, scan_range};
 use crate::table::{self, SegTabs, Slabs, Wins};
 
 /// One chunk of the body and its tables (with segment-local row indices).
@@ -20,16 +21,17 @@ pub struct Segment {
   /// Synthetic text generated for this segment by optional derivation.
   pub(crate) arena: String,
   /// Index of the segment's first entry in the lockfile.
-  pub base: u32,
+  pub base: EntryIdx,
   /// The entries starting in `[start, stop)` belong here.
-  pub start: u32,
-  pub stop: u32,
+  pub start: ByteOffset,
+  pub stop: ByteOffset,
   pub outcome: Outcome,
 }
 
 impl Segment {
+  /// Byte length of this segment's half-open `[start, stop)` range.
   const fn len(&self) -> usize {
-    (self.stop - self.start) as usize
+    self.stop.distance_from(self.start).as_usize()
   }
 }
 
@@ -38,10 +40,10 @@ impl Default for Segment {
     Self {
       tabs: SegTabs::default(),
       arena: String::new(),
-      base: 0,
-      start: 0,
-      stop: 0,
-      outcome: Outcome::Reached(0),
+      base: EntryIdx::ZERO,
+      start: ByteOffset::ZERO,
+      stop: ByteOffset::ZERO,
+      outcome: Outcome::Reached(ByteOffset::ZERO),
     }
   }
 }
@@ -58,13 +60,14 @@ pub enum Plan<'p> {
   Starts(&'p [usize]),
 }
 
+/// Summary of a completed parallel lockfile scan across `segs[..used]`.
 pub struct Run {
   pub pre: Preamble,
-  /// `store.segs[..used]` hold the entries.
+  /// `segs[..used]` hold the populated segments in file order.
   pub used: usize,
   pub len: usize,
-  pub entries_end: u32,
-  pub rest_offset: u32,
+  pub entries_end: ByteOffset,
+  pub rest_offset: ByteOffset,
 }
 
 /// Parse `src` into `slabs` and `segs`, reusing their storage.
@@ -80,13 +83,13 @@ pub fn run(
   }
   let pre = scan::preamble(src, options, false)?;
   let graph = pre.instance_graph.is_some();
-  let n = plan_chunks(src, pre.body, plan, segs);
+  let n = plan_chunks(src, pre.body.as_usize(), plan, segs);
   let segs = &mut segs[..n];
   place_tables(slabs, segs, graph);
   scan(src, segs, slabs.wins(), graph);
   let (used, len, entries_end) = stitch(src, slabs, segs, graph)?;
   let tail = src
-    .get(entries_end as usize..)
+    .get(entries_end.as_usize()..)
     .unwrap_or("")
     .trim_ascii_start();
   Ok(Run {
@@ -94,7 +97,7 @@ pub fn run(
     used,
     len,
     entries_end,
-    rest_offset: len32(src.len() - tail.len()),
+    rest_offset: ByteOffset::from_usize(src.len() - tail.len()),
   })
 }
 
@@ -125,7 +128,7 @@ fn plan_chunks(src: &str, body: usize, plan: Plan<'_>, segs: &mut Vec<Segment>) 
     if segs.len() == n {
       segs.push(Segment::default());
     }
-    segs[n].start = len32(start);
+    segs[n].start = ByteOffset::from_usize(start);
     n += 1;
   };
   put(segs, body);
@@ -151,12 +154,9 @@ fn plan_chunks(src: &str, body: usize, plan: Plan<'_>, segs: &mut Vec<Segment>) 
       }
     }
   }
+  let end = ByteOffset::from_usize(src.len());
   for i in 0..n {
-    segs[i].stop = if i + 1 < n {
-      segs[i + 1].start
-    } else {
-      len32(src.len())
-    };
+    segs[i].stop = if i + 1 < n { segs[i + 1].start } else { end };
   }
   n
 }
@@ -210,7 +210,7 @@ fn scan(src: &str, segs: &mut [Segment], wins: Wins<'_>, graph: bool) {
 
 fn scan_chunk(src: &str, seg: &mut Segment, wins: Wins<'_>, graph: bool) {
   let mut ix = seg.tabs.open(wins);
-  seg.outcome = scan_range(src, seg.start as usize, seg.stop as usize, &mut ix, graph);
+  seg.outcome = scan_range(src, seg.start, seg.stop, &mut ix, graph);
 }
 
 /// Walk the chunks with the sequential cursor (see the module docs).
@@ -220,11 +220,11 @@ fn stitch(
   slabs: &mut Slabs,
   segs: &mut [Segment],
   graph: bool,
-) -> Result<(usize, usize, u32), Error> {
-  let mut cursor = segs.first().map_or(0, |s| s.start);
+) -> Result<(usize, usize, ByteOffset), Error> {
+  let mut cursor = segs.first().map_or(ByteOffset::ZERO, |s| s.start);
   let mut len = 0usize;
   for (i, seg) in segs.iter_mut().enumerate() {
-    seg.base = len32(len);
+    seg.base = EntryIdx::from_usize(len);
     if seg.start != cursor {
       if seg.stop <= cursor {
         seg.tabs.clear();
@@ -246,7 +246,7 @@ fn stitch(
 /// Scan the chunk again from `cursor`, which is inside it.
 #[cold]
 #[inline(never)]
-fn repair(src: &str, slabs: &mut Slabs, seg: &mut Segment, cursor: u32, graph: bool) {
+fn repair(src: &str, slabs: &mut Slabs, seg: &mut Segment, cursor: ByteOffset, graph: bool) {
   seg.start = cursor;
   seg.arena.clear();
   let wins = slabs.wins_for(&seg.tabs);
@@ -284,10 +284,13 @@ mod tests {
     }
   }
 
-  fn plan(src: &str, body: usize, p: Plan<'_>) -> Vec<(u32, u32)> {
+  fn plan(src: &str, body: usize, p: Plan<'_>) -> Vec<(usize, usize)> {
     let mut segs = Vec::new();
     let n = plan_chunks(src, body, p, &mut segs);
-    segs[..n].iter().map(|s| (s.start, s.stop)).collect()
+    segs[..n]
+      .iter()
+      .map(|s| (s.start.as_usize(), s.stop.as_usize()))
+      .collect()
   }
 
   #[test]
@@ -296,14 +299,14 @@ mod tests {
     let body = 6;
     let auto = plan(src, body, Plan::Auto);
     assert_eq!(auto[0].0, 6);
-    assert_eq!(auto.last().unwrap().1 as usize, src.len());
+    assert_eq!(auto.last().unwrap().1, src.len());
     for w in auto.windows(2) {
       assert!(w[0].0 < w[1].0 && w[0].1 == w[1].0, "auto: {auto:?}");
     }
     for target in [0, 1, 2, 7, 64, 1 << 20, usize::MAX] {
       let p = plan(src, body, Plan::Target(target));
       assert_eq!(p[0].0, 6);
-      assert_eq!(p.last().unwrap().1 as usize, src.len());
+      assert_eq!(p.last().unwrap().1, src.len());
       for w in p.windows(2) {
         assert!(w[0].0 < w[1].0 && w[0].1 == w[1].0, "{target}: {p:?}");
       }
@@ -311,7 +314,7 @@ mod tests {
     assert_eq!(plan(src, body, Plan::Target(1)).len(), 3);
     for at in 0..src.len() + 2 {
       let p = plan(src, body, Plan::Starts(&[at, at, 3]));
-      assert!(p.iter().all(|&(s, _)| src.is_char_boundary(s as usize)));
+      assert!(p.iter().all(|&(s, _)| src.is_char_boundary(s)));
       assert_eq!(
         p.len(),
         1 + usize::from(at > body && at < src.len()),
@@ -353,20 +356,26 @@ mod tests {
     let starts: Vec<_> = store
       .segs
       .iter()
-      .map(|s| (s.start as usize, s.base))
+      .map(|s| (s.start.as_usize(), s.base.as_usize()))
       .collect();
     assert_eq!(starts, [(HEAD.len(), 0), (b, 1), (c, 2)]);
     // A start inside entry `a` is repaired from the end of `a` (= b).
     let (store, r) = run_split(&src, &[HEAD.len() + 3, c]);
     assert_eq!(r.unwrap().len, 3);
-    assert_eq!(store.segs[1].start as usize, b);
+    assert_eq!(store.segs[1].start.as_usize(), b);
     assert_eq!(store.slabs.entries(&store.segs[1].tabs).len(), 1);
     // A chunk inside entry `b` that ends before the cursor is skipped.
     let (store, r) = run_split(&src, &[b, b + 2, b + 4, c]);
     assert_eq!(r.unwrap().len, 3);
     assert_eq!(store.slabs.entries(&store.segs[2].tabs).len(), 0);
     assert_eq!(store.slabs.entries(&store.segs[3].tabs).len(), 0);
-    assert_eq!((store.segs[4].start as usize, store.segs[4].base), (c, 2));
+    assert_eq!(
+      (
+        store.segs[4].start.as_usize(),
+        store.segs[4].base.as_usize()
+      ),
+      (c, 2)
+    );
   }
 
   #[test]
@@ -376,7 +385,7 @@ mod tests {
     let b = src.find("b@1").unwrap();
     let (store, r) = run_split(&src, &[junk, b]);
     let r = r.unwrap();
-    assert_eq!((r.used, r.len, r.entries_end as usize), (2, 1, junk));
+    assert_eq!((r.used, r.len, r.entries_end.as_usize()), (2, 1, junk));
     assert!(matches!(store.segs[2].outcome, Outcome::Failed(_)));
     let src = format!("{HEAD}a@1:\n  bogus: 1\n\njunk\n");
     let junk = src.find("junk").unwrap();
@@ -404,6 +413,9 @@ mod tests {
     assert_eq!(plan_chunks(src, 0, Plan::Target(1), &mut segs), 3);
     assert_eq!(plan_chunks(src, 0, Plan::Target(usize::MAX), &mut segs), 1);
     assert_eq!(segs.len(), 3);
-    assert_eq!((segs[0].start, segs[0].stop), (0, len32(src.len())));
+    assert_eq!(
+      (segs[0].start, segs[0].stop),
+      (ByteOffset::ZERO, ByteOffset::from_usize(src.len()))
+    );
   }
 }

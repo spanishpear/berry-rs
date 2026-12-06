@@ -4,7 +4,8 @@
 use crate::error::Error;
 use crate::options::{CompactFeatures, InstanceGraphVersion, ParseOptions};
 use crate::pipeline::{self, Segment};
-use crate::scan::{Preamble, Text};
+use crate::record::{ByteOffset, EntryRec, Text};
+use crate::scan::Preamble;
 use crate::table::{SegTabs, Slabs};
 use crate::view::EntryView;
 use std::fmt;
@@ -128,8 +129,8 @@ pub struct Lockfile<'a> {
   pub(crate) segs: Vec<Segment>,
   pub(crate) used: usize,
   len: usize,
-  entries_end: u32,
-  rest_offset: u32,
+  entries_end: ByteOffset,
+  rest_offset: ByteOffset,
 }
 
 impl<'a> Lockfile<'a> {
@@ -309,10 +310,10 @@ impl<'a> Lockfile<'a> {
     // The last segment starting at or before `i` (empty segments share the
     // base of the next one, so this lands on the one holding `i`).
     let s = segs
-      .partition_point(|s| s.base as usize <= i)
+      .partition_point(|s| s.base.as_usize() <= i)
       .checked_sub(1)?;
     let seg = &segs[s];
-    let rec = self.slabs.entries(&seg.tabs).get(i - seg.base as usize)?;
+    let rec = self.slabs.entries(&seg.tabs).get(i - seg.base.as_usize())?;
     Some(EntryView::new(self.text(), &self.slabs, &seg.tabs, rec))
   }
 
@@ -337,14 +338,17 @@ impl<'a> Lockfile<'a> {
   #[inline]
   #[must_use]
   pub const fn entries_end(&self) -> usize {
-    self.entries_end as usize
+    self.entries_end.as_usize()
   }
 
   /// The unparsed rest of the input, without leading whitespace: empty for
   /// a complete lockfile.
   #[must_use]
   pub fn remaining(&self) -> &str {
-    self.source().get(self.rest_offset as usize..).unwrap_or("")
+    self
+      .source()
+      .get(self.rest_offset.as_usize()..)
+      .unwrap_or("")
   }
 }
 
@@ -354,7 +358,7 @@ impl fmt::Debug for Lockfile<'_> {
       .field("metadata", &self.metadata())
       .field("entries", &self.len)
       .field("segments", &self.used)
-      .field("entries_end", &self.entries_end)
+      .field("entries_end", &self.entries_end.as_usize())
       .field("remaining_len", &self.remaining().len())
       .finish_non_exhaustive()
   }
@@ -368,7 +372,7 @@ impl<'l> IntoIterator for &'l Lockfile<'_> {
   }
 }
 
-type Run<'l> = (&'l SegTabs, std::slice::Iter<'l, crate::scan::EntryRec>);
+type Run<'l> = (&'l SegTabs, std::slice::Iter<'l, EntryRec>);
 
 /// Iterator over the entries of a [`Lockfile`], in file order.
 #[derive(Clone)]

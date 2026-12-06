@@ -1,199 +1,60 @@
-//! The lockfile grammar: a byte-cursor scanner for the entries Yarn writes.
+//! The lockfile entry grammar: a byte-cursor scanner for the entries Yarn writes.
 //!
-//! Each entry is a key line of descriptors, then two-space indented
-//! `key: value` lines and blocks of four-space indented lines. Results are
-//! `u32` spans into the text, written to the span tables of [`crate::table`].
-//! Text that is not an entry ends the parse there ([`Outcome::Stopped`]).
+//! Each entry begins with a key line of descriptors followed by two-space
+//! indented `key: value` properties and four-space indented blocks. Parsed
+//! results are written directly as [`crate::record`] rows into the flat span
+//! tables of [`crate::table`]. Any text that is not a valid entry stops the
+//! scan cleanly ([`Outcome::Stopped`]).
+
+mod preamble;
+
+pub use preamble::{Preamble, preamble};
 
 use crate::error::{Error, ErrorKind};
-use crate::options::{CompactFeatures, InstanceGraphVersion, ParseOptions};
+use crate::record::{
+  ByteOffset, EntryRec, ExtrasIdx, ExtrasRec, GraphIdx, GraphRec, Language, MetaField, MetaRec,
+  NameRange, PackedMeta, RowRange, Span, VirtualRec,
+};
 use crate::table::{Index, Table};
 use memchr::memchr;
 
-/// Borrowed original text and separately stored synthetic text.
-#[derive(Clone, Copy, Debug)]
-pub struct Text<'l> {
-  pub src: &'l str,
-  pub arena: &'l str,
+/// How the entry loop over one chunk ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+  /// Every entry starting in the chunk parsed; the last one ended here (at
+  /// or past the chunk end).
+  Reached(ByteOffset),
+  /// The text at this offset is not an entry.
+  Stopped(ByteOffset),
+  /// A malformed known construct failed at a specific byte offset.
+  Failed(Error),
 }
 
-impl<'l> Text<'l> {
-  #[inline]
-  pub const fn new(src: &'l str, arena: &'l str) -> Self {
-    Self { src, arena }
-  }
-
-  /// Offsets through `src.len()` belong to the source; later ones to the arena.
-  #[inline]
-  pub fn slice(self, start: usize, end: usize) -> &'l str {
-    if start <= self.src.len() {
-      self.src.get(start..end).unwrap_or("")
-    } else {
-      let base = self.src.len() + 1;
-      end
-        .checked_sub(base)
-        .and_then(|end| self.arena.get(start - base..end))
-        .unwrap_or("")
+/// Scan the entries starting in `[start, stop)` of `src` into `ix`.
+///
+/// An entry whose header starts before `stop` is scanned to completion even
+/// when its body runs past `stop`.
+pub fn scan_range(
+  src: &str,
+  start: ByteOffset,
+  stop: ByteOffset,
+  ix: &mut Index<'_>,
+  graph_enabled: bool,
+) -> Outcome {
+  let b = src.as_bytes();
+  let mut pos = start.as_usize();
+  let stop = stop.as_usize();
+  while pos < stop {
+    match entry(b, pos, ix, graph_enabled) {
+      Ok(next) => pos = next,
+      Err(end) => return end,
     }
   }
+  Outcome::Reached(ByteOffset::from_usize(pos))
 }
 
-/// A byte range `start..start + len` into the source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Span {
-  pub start: u32,
-  pub len: u32,
-}
-
-/// Offsets are `u32`, and `u32::MAX` marks [`Span::NONE`].
-pub const MAX_INPUT_LEN: usize = u32::MAX as usize - 1;
-
-impl Span {
-  /// An absent value.
-  pub const NONE: Self = Self {
-    start: u32::MAX,
-    len: 0,
-  };
-
-  #[inline]
-  pub fn new(s: usize, e: usize) -> Self {
-    debug_assert!(s <= e && e <= MAX_INPUT_LEN);
-    Self {
-      start: len32(s),
-      len: len32(e - s),
-    }
-  }
-
-  #[inline]
-  pub fn get_src(self, src: &str) -> &str {
-    let s = self.start as usize;
-    &src[s..s + self.len as usize]
-  }
-
-  #[inline]
-  pub fn opt_src(self, src: &str) -> Option<&str> {
-    (self != Self::NONE).then(|| self.get_src(src))
-  }
-
-  /// Read a span from either original or synthetic text.
-  #[inline]
-  pub fn get(self, text: Text<'_>) -> &str {
-    let s = self.start as usize;
-    text.slice(s, s + self.len as usize)
-  }
-
-  /// Read an optional span from either backing string.
-  #[inline]
-  pub fn opt(self, text: Text<'_>) -> Option<&str> {
-    (self != Self::NONE).then(|| self.get(text))
-  }
-}
-
-/// A name and a range: an entry descriptor or a dependency or bin line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NameRange {
-  pub name: Span,
-  pub range: Span,
-}
-
-/// `[start, end)` rows of a side table.
-pub type Range32 = (u32, u32);
-
-/// One entry: its scalar fields and its rows in the side tables.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EntryRec {
-  pub descs: Range32,
-  pub deps: Range32,
-  pub peers: Range32,
-  pub bins: Range32,
-  pub dmeta: Range32,
-  pub pmeta: Range32,
-  pub version: Span,
-  pub resolution: Span,
-  pub language: Span,
-  pub checksum: Span,
-  pub conditions: Span,
-  pub link_soft: bool,
-  /// Segment-local index into `graphs`, or [`NO_GRAPH`].
-  pub graph: u32,
-}
-
-/// No graph record was scanned for an entry.
-pub const NO_GRAPH: u32 = u32::MAX;
-
-impl EntryRec {
-  const fn empty() -> Self {
-    Self {
-      descs: (0, 0),
-      deps: (0, 0),
-      peers: (0, 0),
-      bins: (0, 0),
-      dmeta: (0, 0),
-      pmeta: (0, 0),
-      version: Span::NONE,
-      resolution: Span::NONE,
-      language: Span::NONE,
-      checksum: Span::NONE,
-      conditions: Span::NONE,
-      link_soft: false,
-      graph: NO_GRAPH,
-    }
-  }
-}
-
-/// Rows belonging to one embedded virtual instance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VirtualRec {
-  pub name: Span,
-  pub overrides: Range32,
-}
-
-/// Segment-local graph rows belonging to one lockfile entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GraphRec {
-  pub original_descriptors: Range32,
-  pub overrides: Range32,
-  pub virtuals: Range32,
-}
-
-impl GraphRec {
-  pub const EMPTY: Self = Self {
-    original_descriptors: (0, 0),
-    overrides: (0, 0),
-    virtuals: (0, 0),
-  };
-}
-
-/// The three `Option<bool>` of a dependency's meta, two bits each at these
-/// shifts: `0` is `None`, `2` is `Some(false)`, `3` is `Some(true)`.
-pub type PackedMeta = u8;
-
-pub const META_BUILT: u8 = 0;
-pub const META_OPTIONAL: u8 = 2;
-pub const META_UNPLUGGED: u8 = 4;
-
-#[inline]
-pub const fn unpack_meta(m: PackedMeta, shift: u8) -> Option<bool> {
-  match (m >> shift) & 3 {
-    0 => None,
-    v => Some(v == 3),
-  }
-}
-
-const fn pack_meta(m: PackedMeta, shift: u8, v: bool) -> PackedMeta {
-  (m & !(3 << shift)) | ((2 | v as u8) << shift)
-}
-
-/// Lengths and offsets are bounded by [`MAX_INPUT_LEN`].
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
-pub const fn len32(n: usize) -> u32 {
-  n as u32
-}
-
-/// `memchr(needle, b)`, inlined for the first 32 bytes: most searches here
-/// end within a short name or value, where the call to `memchr` costs more
-/// than the search.
+/// Find `needle` in `b`, checking up to 32 leading bytes with SWAR before
+/// delegating longer tails to `memchr`.
 #[inline]
 fn find(needle: u8, b: &[u8]) -> Option<usize> {
   const ONES: u64 = u64::from_ne_bytes([1; 8]);
@@ -203,8 +64,6 @@ fn find(needle: u8, b: &[u8]) -> Option<usize> {
     && let Some(word) = b.get(s..).and_then(<[u8]>::first_chunk)
   {
     let x = u64::from_le_bytes(*word) ^ (ONES * u64::from(needle));
-    // The lowest byte of `x` that is zero gets its high bit set (higher
-    // bytes may get false positives).
     let zero = x.wrapping_sub(ONES) & !x & HIGH;
     if zero != 0 {
       return Some(s + (zero.trailing_zeros() / 8) as usize);
@@ -214,7 +73,7 @@ fn find(needle: u8, b: &[u8]) -> Option<usize> {
   memchr(needle, b.get(s..)?).map(|i| s + i)
 }
 
-/// The end of the line at `p` (its `'\n'`, or the end of the input).
+/// Return the offset of the `\n` ending the line at `p`, or `b.len()` at EOF.
 #[inline]
 fn line_end(b: &[u8], p: usize) -> usize {
   b.get(p..)
@@ -222,19 +81,19 @@ fn line_end(b: &[u8], p: usize) -> usize {
     .map_or(b.len(), |i| p + i)
 }
 
-/// `true` if the text at `p` starts with `s`.
+/// Return `true` when `b[p..]` begins with `prefix`.
 #[inline]
-fn at(b: &[u8], p: usize, s: &[u8]) -> bool {
-  b.get(p..).is_some_and(|rest| rest.starts_with(s))
+fn at(b: &[u8], p: usize, prefix: &[u8]) -> bool {
+  b.get(p..).is_some_and(|rest| rest.starts_with(prefix))
 }
 
-/// The start of the line after the one ending at `le`.
+/// Return the start of the line following the one ending at `le`.
 #[inline]
 fn next_line(b: &[u8], le: usize) -> usize {
   (le + 1).min(b.len())
 }
 
-/// `b[s..e]` without surrounding `"`.
+/// Return a [`Span`] for `b[s..e]` with surrounding `"` bytes stripped.
 #[inline]
 fn unquote(b: &[u8], mut s: usize, mut e: usize) -> Span {
   while s < e && b[s] == b'"' {
@@ -246,6 +105,7 @@ fn unquote(b: &[u8], mut s: usize, mut e: usize) -> Span {
   Span::new(s, e)
 }
 
+/// Known two-space indented property keys on a Berry lockfile entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
   Version,
@@ -264,8 +124,18 @@ enum Key {
   Virtuals,
 }
 
-/// The property key at `k0` and the position of its `':'`, picked by its
-/// first byte and confirmed with one comparison.
+impl Key {
+  /// Whether this property belongs to the opt-in embedded instance graph.
+  #[inline]
+  const fn is_graph(self) -> bool {
+    matches!(
+      self,
+      Self::OriginalDescriptors | Self::DependencyOverrides | Self::Virtuals
+    )
+  }
+}
+
+/// Identify the two-space indented property key at `k0` and return its `:` offset.
 #[inline]
 fn known_key(b: &[u8], k0: usize) -> Option<(Key, usize)> {
   let rest = b.get(k0..)?;
@@ -290,178 +160,25 @@ fn known_key(b: &[u8], k0: usize) -> Option<(Key, usize)> {
   is(name).then_some((key, k0 + name.len()))
 }
 
-/// The header and `__metadata` block before the first entry.
-#[derive(Debug, Clone, Copy)]
-pub struct Preamble {
-  pub version: Span,
-  pub cache_key: Span,
-  pub instance_graph: Option<InstanceGraphVersion>,
-  pub compact: CompactFeatures,
-  /// Offset of the first entry.
-  pub body: usize,
+/// In-progress scalar fields accumulated while scanning a single entry.
+struct EntryScalars {
+  rec: EntryRec,
+  conditions: Span,
+  language: Span,
 }
 
-const HEADER: &[u8] = b"# This file is generated by running \"yarn install\" inside your project.\n# Manual changes might be lost - proceed with caution!\n\n";
-
-pub fn preamble(
-  src: &str,
-  options: ParseOptions,
-  require_standard_keys: bool,
-) -> Result<Preamble, Error> {
-  let b = src.as_bytes();
-  if !b.starts_with(HEADER) {
-    return Err(Error::new(ErrorKind::InvalidHeader, 0));
-  }
-  let bad = || Error::new(ErrorKind::InvalidMetadata, HEADER.len());
-  let mut p = HEADER.len() + b"__metadata:\n".len();
-  if !at(b, HEADER.len(), b"__metadata:\n") {
-    return Err(bad());
-  }
-  let (version_key, version) = metadata_value(b, &mut p).ok_or_else(bad)?;
-  let (cache_key_key, cache_key) = metadata_value(b, &mut p).ok_or_else(bad)?;
-  if require_standard_keys
-    && (version_key.get_src(src) != "version" || cache_key_key.get_src(src) != "cacheKey")
-  {
-    return Err(bad());
-  }
-  let mut instance_graph = None;
-  let mut compact_header = None;
-  if options.allows_instance_graph()
-    || !options.allowed_compact().is_empty()
-    || options.is_strict_metadata()
-  {
-    while at(b, p, b"  ") {
-      let start = p + 2;
-      let (key, value) = metadata_value(b, &mut p)
-        .ok_or_else(|| Error::new(malformed_metadata_kind(b, start, options), start))?;
-      match key.get_src(src) {
-        "instanceGraph" if options.allows_instance_graph() => {
-          if instance_graph.is_some() {
-            return Err(Error::new(ErrorKind::InvalidMetadata, start));
-          }
-          if value.get_src(src) != "1" {
-            return Err(Error::new(
-              ErrorKind::UnsupportedInstanceGraph,
-              value.start as usize,
-            ));
-          }
-          instance_graph = Some(InstanceGraphVersion::V1);
-        }
-        "compactLockfile" if !options.allowed_compact().is_empty() => {
-          if compact_header.replace(value).is_some() {
-            return Err(Error::new(ErrorKind::InvalidMetadata, start));
-          }
-        }
-        _ if options.is_strict_metadata() => {
-          return Err(Error::new(ErrorKind::UnknownMetadata, start));
-        }
-        _ => {}
-      }
-    }
-  }
-  let compact = if let Some(value) = compact_header {
-    if instance_graph.is_none() {
-      return Err(Error::new(
-        ErrorKind::CompactWithoutInstanceGraph,
-        value.start as usize,
-      ));
-    }
-    let features = CompactFeatures::parse_header(value.get_src(src))
-      .ok_or_else(|| Error::new(ErrorKind::UnknownCompactOption, value.start as usize))?;
-    if !options.allowed_compact().contains(features) {
-      return Err(Error::new(
-        ErrorKind::UnknownCompactOption,
-        value.start as usize,
-      ));
-    }
-    features
-  } else {
-    CompactFeatures::NONE
-  };
-  while b.get(p) == Some(&b'\n') {
-    p += 1;
-  }
-  Ok(Preamble {
-    version,
-    cache_key,
-    instance_graph,
-    compact,
-    body: p,
-  })
-}
-
-/// Distinguish an unknown key from a malformed known key or an incomplete line.
-fn malformed_metadata_kind(b: &[u8], start: usize, options: ParseOptions) -> ErrorKind {
-  let rest = b.get(start..).unwrap_or_default();
-  let Some(end) = rest.iter().position(|&byte| byte == b'\n') else {
-    return ErrorKind::InvalidMetadata;
-  };
-  let line = &rest[..end];
-  let key_end = line.iter().position(|&byte| byte == b':').unwrap_or(end);
-  let known = match &line[..key_end] {
-    b"version" | b"cacheKey" => true,
-    b"instanceGraph" => options.allows_instance_graph(),
-    b"compactLockfile" => !options.allowed_compact().is_empty(),
-    _ => false,
-  };
-  if known || !options.is_strict_metadata() {
-    ErrorKind::InvalidMetadata
-  } else {
-    ErrorKind::UnknownMetadata
-  }
-}
-
-/// The value of the `  key: value` line at `p`, quotes stripped; advances
-/// `p` past the line.
-fn metadata_value(b: &[u8], p: &mut usize) -> Option<(Span, Span)> {
-  let s = *p + 2;
-  let le = s + find(b'\n', b.get(s..)?)?;
-  let colon = s + memchr(b':', &b[s..le])?;
-  if !at(b, *p, b"  ") || b.get(colon + 1) != Some(&b' ') {
-    return None;
-  }
-  *p = le + 1;
-  Some((Span::new(s, colon), unquote(b, colon + 2, le)))
-}
-
-/// How the entry loop over one chunk ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-  /// Every entry starting in the chunk parsed; the last one ended here (at
-  /// or past the chunk end).
-  Reached(u32),
-  /// The text at this offset is not an entry.
-  Stopped(u32),
-  Failed(Error),
-}
-
-/// Parse the entries starting in `[start, stop)` of `src` into `ix`. The
-/// last one may run past `stop`.
-pub fn scan_range(
-  src: &str,
-  start: usize,
-  stop: usize,
-  ix: &mut Index<'_>,
-  graph_enabled: bool,
-) -> Outcome {
-  let b = src.as_bytes();
-  let mut pos = start;
-  while pos < stop {
-    match entry(b, pos, ix, graph_enabled) {
-      Ok(next) => pos = next,
-      Err(end) => return end,
-    }
-  }
-  Outcome::Reached(len32(pos))
-}
-
-/// Scan the entry at `pos` and return the start of the next one. On `Err`,
-/// rows already written for this entry stay in the side tables, but no
-/// entry refers to them.
+/// Scan the entry starting at `pos` and return the start of the next entry.
+///
+/// On `Err`, any side-table rows written while inspecting this entry remain
+/// unreferenced because no [`EntryRec`] is pushed.
 fn entry(b: &[u8], pos: usize, ix: &mut Index<'_>, graph_enabled: bool) -> Result<usize, Outcome> {
-  let stop = || Outcome::Stopped(len32(pos));
+  let stop = || Outcome::Stopped(ByteOffset::from_usize(pos));
   let (list, list_end, mut p) = key_line(b, pos).ok_or_else(stop)?;
-  let mut rec = EntryRec::empty();
+  let mut scalars = EntryScalars {
+    rec: EntryRec::empty(),
+    conditions: Span::NONE,
+    language: Span::NONE,
+  };
   let mut graph = GraphRec::EMPTY;
   let mut has_graph = false;
   let starts = [
@@ -472,8 +189,7 @@ fn entry(b: &[u8], pos: usize, ix: &mut Index<'_>, graph_enabled: bool) -> Resul
     ix.dmeta.len(),
     ix.pmeta.len(),
   ];
-  let odescs_start = len32(ix.odescs.len());
-  let virts_start = len32(ix.virts.len());
+  let (odescs_start, virts_start) = (ix.odescs.len(), ix.virts.len());
   descriptors(b, list, list_end, &mut ix.descs).ok_or_else(stop)?;
   while b.get(p) == Some(&b' ') {
     if b.get(p + 1) != Some(&b' ') {
@@ -482,12 +198,7 @@ fn entry(b: &[u8], pos: usize, ix: &mut Index<'_>, graph_enabled: bool) -> Resul
     let k0 = p + 2;
     let fail = |kind| Outcome::Failed(Error::new(kind, k0));
     let (key, colon) = known_key(b, k0).ok_or_else(|| fail(ErrorKind::UnknownProperty))?;
-    if !graph_enabled
-      && matches!(
-        key,
-        Key::OriginalDescriptors | Key::DependencyOverrides | Key::Virtuals
-      )
-    {
+    if !graph_enabled && key.is_graph() {
       return Err(fail(ErrorKind::UnknownProperty));
     }
     let next = match (key, b.get(colon + 1)) {
@@ -498,40 +209,26 @@ fn entry(b: &[u8], pos: usize, ix: &mut Index<'_>, graph_enabled: bool) -> Resul
       (Key::PeerDependenciesMeta, Some(b'\n')) => meta(b, colon + 2, &mut ix.pmeta),
       (Key::OriginalDescriptors, Some(b'\n')) if graph_enabled => {
         let next = original_descriptors(b, colon + 2, &mut ix.odescs);
-        graph.original_descriptors = (odescs_start, len32(ix.odescs.len()));
+        graph.original_descriptors = RowRange::new(odescs_start, ix.odescs.len());
         has_graph = true;
         next
       }
       (Key::DependencyOverrides, Some(b'\n')) if graph_enabled => {
-        let start = len32(ix.overrides.len());
+        let start = ix.overrides.len();
         let next = pairs::<4>(b, colon + 2, &mut ix.overrides);
-        graph.overrides = (start, len32(ix.overrides.len()));
+        graph.overrides = RowRange::new(start, ix.overrides.len());
         has_graph = true;
         next
       }
       (Key::Virtuals, Some(b'\n')) if graph_enabled => {
         let next = virtuals(b, colon + 2, &mut ix.overrides, &mut ix.virts);
-        graph.virtuals = (virts_start, len32(ix.virts.len()));
+        graph.virtuals = RowRange::new(virts_start, ix.virts.len());
         has_graph = true;
         next
       }
       (_, Some(b' ')) => {
-        let (v, le) = (colon + 2, line_end(b, colon + 2));
-        match key {
-          Key::Version => rec.version = unquote(b, v, le),
-          Key::Resolution => rec.resolution = unquote(b, v, le),
-          Key::LanguageName => rec.language = Span::new(v, le),
-          Key::Checksum => rec.checksum = Span::new(v, le),
-          Key::Conditions => rec.conditions = Span::new(v, le),
-          Key::LinkType => {
-            rec.link_soft = match &b[v..le] {
-              b"hard" => false,
-              b"soft" => true,
-              _ => return Err(fail(ErrorKind::InvalidLinkType)),
-            };
-          }
-          _ => return Err(stop()),
-        }
+        let le = line_end(b, colon + 2);
+        scalar_property(b, key, colon + 2..le, pos, k0, &mut scalars)?;
         Some(next_line(b, le))
       }
       _ => None,
@@ -541,24 +238,92 @@ fn entry(b: &[u8], pos: usize, ix: &mut Index<'_>, graph_enabled: bool) -> Resul
   while b.get(p) == Some(&b'\n') {
     p += 1;
   }
-  let rows = |start: usize, t: usize| (len32(start), len32(t));
-  rec.descs = rows(starts[0], ix.descs.len());
-  rec.deps = rows(starts[1], ix.deps.len());
-  rec.peers = rows(starts[2], ix.peers.len());
-  rec.bins = rows(starts[3], ix.bins.len());
-  rec.dmeta = rows(starts[4], ix.dmeta.len());
-  rec.pmeta = rows(starts[5], ix.pmeta.len());
-  if has_graph {
-    rec.graph = len32(ix.graphs.len());
-    ix.graphs.push(graph);
+  scalars.rec.descs = RowRange::new(starts[0], ix.descs.len());
+  scalars.rec.deps = RowRange::new(starts[1], ix.deps.len());
+  let cold_rows = ix.peers.len() != starts[2]
+    || ix.bins.len() != starts[3]
+    || ix.dmeta.len() != starts[4]
+    || ix.pmeta.len() != starts[5];
+  if has_graph
+    || cold_rows
+    || scalars.conditions != Span::NONE
+    || scalars.rec.flags.language() == Language::Custom
+  {
+    scalars.rec.extras = push_extras(
+      ix,
+      [starts[2], starts[3], starts[4], starts[5]],
+      scalars.conditions,
+      scalars.language,
+      has_graph.then_some(graph),
+    );
   }
-  ix.entries.push(rec);
+  ix.entries.push(scalars.rec);
   Ok(p)
 }
 
-/// The descriptor list of the key line at `pos` and the start of the line
-/// after the key. Yarn writes `"a@1, b@2":`, `a@1:` (no special characters)
-/// or, for keys over 1024 bytes, `? "a@1, ..."` followed by a `:` line.
+/// Apply one inline `  key: value` property line to `scalars`.
+#[inline]
+fn scalar_property(
+  b: &[u8],
+  key: Key,
+  val: std::ops::Range<usize>,
+  pos: usize,
+  k0: usize,
+  scalars: &mut EntryScalars,
+) -> Result<(), Outcome> {
+  let (v, le) = (val.start, val.end);
+  match key {
+    Key::Version => scalars.rec.version = unquote(b, v, le),
+    Key::Resolution => scalars.rec.resolution = unquote(b, v, le),
+    Key::LanguageName => match &b[v..le] {
+      b"node" => scalars.rec.flags.set_language(Language::Node),
+      b"unknown" => scalars.rec.flags.set_language(Language::Unknown),
+      _ => {
+        scalars.rec.flags.set_language(Language::Custom);
+        scalars.language = Span::new(v, le);
+      }
+    },
+    Key::Checksum => scalars.rec.checksum = Span::new(v, le),
+    Key::Conditions => scalars.conditions = Span::new(v, le),
+    Key::LinkType => match &b[v..le] {
+      b"hard" => scalars.rec.flags.set_link_soft(false),
+      b"soft" => scalars.rec.flags.set_link_soft(true),
+      _ => return Err(Outcome::Failed(Error::new(ErrorKind::InvalidLinkType, k0))),
+    },
+    _ => return Err(Outcome::Stopped(ByteOffset::from_usize(pos))),
+  }
+  Ok(())
+}
+
+/// Record cold side-table ranges and optional instance-graph metadata.
+#[cold]
+fn push_extras(
+  ix: &mut Index<'_>,
+  starts: [usize; 4],
+  conditions: Span,
+  language: Span,
+  graph: Option<GraphRec>,
+) -> ExtrasIdx {
+  let graph = graph.map_or(GraphIdx::NONE, |rec| {
+    let idx = GraphIdx::from_usize(ix.graphs.len());
+    ix.graphs.push(rec);
+    idx
+  });
+  let idx = ExtrasIdx::from_usize(ix.extras.len());
+  ix.extras.push(ExtrasRec {
+    peers: RowRange::new(starts[0], ix.peers.len()),
+    bins: RowRange::new(starts[1], ix.bins.len()),
+    dmeta: RowRange::new(starts[2], ix.dmeta.len()),
+    pmeta: RowRange::new(starts[3], ix.pmeta.len()),
+    conditions,
+    language,
+    graph,
+  });
+  idx
+}
+
+/// Parse the descriptor list header at `pos` (`"a@1, b@2":`, `a@1:`, or
+/// wrapped `? "a@1, ..."\n:`) and return `(list_start, list_end, body_pos)`.
 fn key_line(b: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
   let le = pos + find(b'\n', b.get(pos..)?)?;
   match &b[pos..le] {
@@ -571,13 +336,12 @@ fn key_line(b: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
   }
 }
 
-/// `name@range` items of `b[s..e]`, separated by `", "`. A name ends at its
-/// first `@` after the first byte (a scoped name starts with `@`).
+/// Split comma-separated `name@range` items in `b[q..e]` at their first
+/// non-leading `@` (preserving scoped `@scope/name` prefixes).
 fn descriptors(b: &[u8], mut q: usize, e: usize, out: &mut Table<'_, NameRange>) -> Option<()> {
   loop {
     let end = memchr(b',', &b[q..e]).map_or(e, |i| q + i);
     let at = q + 1 + memchr(b'@', b.get(q + 1..end)?)?;
-    // berry 0.6 trims trailing whitespace inside a quoted range; Yarn keeps it.
     let range = b[at + 1..end].trim_ascii_end();
     out.push(NameRange {
       name: Span::new(q, at),
@@ -593,8 +357,7 @@ fn descriptors(b: &[u8], mut q: usize, e: usize, out: &mut Table<'_, NameRange>)
   }
 }
 
-/// The `    name: value` lines of a `dependencies`, `peerDependencies` or
-/// `bin` block at `p`, quotes stripped. Returns the end of the block.
+/// Scan `INDENT`-indented `name: value` lines into `out` and return the end offset.
 fn pairs<const INDENT: usize>(
   b: &[u8],
   mut p: usize,
@@ -619,14 +382,14 @@ fn pairs<const INDENT: usize>(
   Some(p)
 }
 
-/// Original descriptor list items, split at the first non-leading `@`.
+/// Scan `    - descriptor` sequence items for `originalDescriptors`.
 fn original_descriptors(b: &[u8], mut p: usize, out: &mut Table<'_, NameRange>) -> Option<usize> {
   while at(b, p, b"    - ") {
     let s = p + 6;
     let le = line_end(b, s);
     let item = unquote(b, s, le);
-    let q = item.start as usize;
-    let end = q + item.len as usize;
+    let q = item.start.as_usize();
+    let end = item.end_usize();
     let at = q + 1 + memchr(b'@', b.get(q + 1..end)?)?;
     out.push(NameRange {
       name: Span::new(q, at),
@@ -637,7 +400,7 @@ fn original_descriptors(b: &[u8], mut p: usize, out: &mut Table<'_, NameRange>) 
   Some(p)
 }
 
-/// Virtual instances with zero or more six-space dependency overrides.
+/// Scan `    <id>:` virtual instance blocks and their six-space override pairs.
 fn virtuals(
   b: &[u8],
   mut p: usize,
@@ -652,14 +415,12 @@ fn virtuals(
     let le = line_end(b, s);
     let colon = s + b.get(s..le)?.iter().rposition(|&byte| byte == b':')?;
     let name = unquote(b, s, colon);
-    if name.len == 0
-      || b[name.start as usize..(name.start + name.len) as usize].starts_with(b"virtual:")
-    {
+    if name.len.is_empty() || b[name.start.as_usize()..name.end_usize()].starts_with(b"virtual:") {
       return None;
     }
     let inline = b.get(colon + 1..le)?;
     p = next_line(b, le);
-    let start = len32(overrides.len());
+    let start = overrides.len();
     if inline.is_empty() {
       p = pairs::<6>(b, p, overrides)?;
     } else if inline != b" {}" {
@@ -667,22 +428,20 @@ fn virtuals(
     }
     out.push(VirtualRec {
       name,
-      overrides: (start, len32(overrides.len())),
+      overrides: RowRange::new(start, overrides.len()),
     });
   }
   Some(p)
 }
 
-const META_KEYS: [(&[u8], u8); 3] = [
-  (b"built: ", META_BUILT),
-  (b"optional: ", META_OPTIONAL),
-  (b"unplugged: ", META_UNPLUGGED),
+const META_KEYS: [(&[u8], MetaField); 3] = [
+  (b"built: ", MetaField::Built),
+  (b"optional: ", MetaField::Optional),
+  (b"unplugged: ", MetaField::Unplugged),
 ];
 
-/// The `    name:` lines of a `dependenciesMeta` or `peerDependenciesMeta`
-/// block at `p`, each with its `      key: true|false` lines. Returns the end
-/// of the block.
-fn meta(b: &[u8], mut p: usize, out: &mut Table<'_, (Span, PackedMeta)>) -> Option<usize> {
+/// Scan a `dependenciesMeta` or `peerDependenciesMeta` block at `p`.
+fn meta(b: &[u8], mut p: usize, out: &mut Table<'_, MetaRec>) -> Option<usize> {
   while at(b, p, b"    ") {
     let s = p + 4;
     let le = line_end(b, s);
@@ -691,24 +450,26 @@ fn meta(b: &[u8], mut p: usize, out: &mut Table<'_, (Span, PackedMeta)>) -> Opti
     }
     let name = unquote(b, s, le - 1);
     p = next_line(b, le);
-    let mut m = 0;
+    let mut m = PackedMeta::EMPTY;
     while at(b, p, b"      ") {
       let le = line_end(b, p + 6);
       let line = &b[p + 6..le];
-      let (shift, value) = META_KEYS
+      let (field, value) = META_KEYS
         .iter()
-        .find_map(|&(key, shift)| Some((shift, line.strip_prefix(key)?)))?;
-      m = pack_meta(m, shift, value == b"true");
+        .find_map(|&(key, field)| Some((field, line.strip_prefix(key)?)))?;
+      m = m.with(field, value == b"true");
       p = next_line(b, le);
     }
-    out.push((name, m));
+    out.push(MetaRec { name, meta: m });
   }
   Some(p)
 }
 
 #[cfg(test)]
 mod tests {
+  use super::preamble::HEADER;
   use super::*;
+  use crate::record::Text;
   use crate::{ErrorKind, Lockfile, ParseOptions};
 
   const HEAD: &str = "# This file is generated by running \"yarn install\" inside your project.\n# Manual changes might be lost - proceed with caution!\n\n__metadata:\n  version: 8\n  cacheKey: 10\n\n";
@@ -853,7 +614,6 @@ mod tests {
     assert_eq!(text.slice(base + 3, base + 5), "th");
   }
 
-  /// Every prefix and every one-byte deletion parses or fails without a panic.
   #[test]
   fn truncations_and_deletions_never_panic() {
     let src = format!("{HEAD}{ENTRY}\n? \"w@npm:1\"\n:\n  version: 1\n");
@@ -888,13 +648,38 @@ mod tests {
   }
 
   #[test]
+  fn hot_cold_entry_record_and_language_variants() {
+    assert_eq!(size_of::<EntryRec>(), 48);
+    let lf = parse(
+      "a@1:\n  version: 1\n\n\
+       b@1:\n  languageName: python\n  languageName: node\n\n\
+       c@1:\n  languageName: node\n  languageName: unknown\n\n\
+       d@1:\n  languageName: \n\n\
+       e@1:\n  languageName: \"node\"\n",
+    )
+    .unwrap();
+    assert_eq!(lf.entry(0).unwrap().language_name(), "unknown");
+    assert!(lf.entry(0).unwrap().peer_dependencies().is_empty());
+    assert!(lf.entry(0).unwrap().bin().is_empty());
+    assert!(lf.entry(0).unwrap().dependencies_meta().is_empty());
+    assert!(lf.entry(0).unwrap().peer_dependencies_meta().is_empty());
+    assert_eq!(lf.entry(0).unwrap().conditions(), None);
+    assert_eq!(lf.entry(1).unwrap().language_name(), "node");
+    assert_eq!(lf.entry(2).unwrap().language_name(), "unknown");
+    assert_eq!(lf.entry(3).unwrap().language_name(), "");
+    assert_eq!(lf.entry(4).unwrap().language_name(), "\"node\"");
+  }
+
+  #[test]
   fn meta_packs_three_options() {
-    let m = pack_meta(pack_meta(0, META_BUILT, true), META_UNPLUGGED, false);
-    assert_eq!(unpack_meta(m, META_BUILT), Some(true));
-    assert_eq!(unpack_meta(m, META_OPTIONAL), None);
-    assert_eq!(unpack_meta(m, META_UNPLUGGED), Some(false));
+    let m = PackedMeta::EMPTY
+      .with(MetaField::Built, true)
+      .with(MetaField::Unplugged, false);
+    assert_eq!(m.get(MetaField::Built), Some(true));
+    assert_eq!(m.get(MetaField::Optional), None);
+    assert_eq!(m.get(MetaField::Unplugged), Some(false));
     assert_eq!(
-      unpack_meta(pack_meta(m, META_BUILT, false), META_BUILT),
+      m.with(MetaField::Built, false).get(MetaField::Built),
       Some(false)
     );
   }

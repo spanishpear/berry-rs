@@ -2,7 +2,7 @@
 //! allocator.
 //!
 //! * `parse_with` + recycled buffers: zero allocations.
-//! * `parse`: a constant number (the segment list and the seven table
+//! * `parse`: a constant number (the segment list and the eight standard table
 //!   buffers), independent of the number of entries, chunks and threads.
 //!
 //! Everything runs in one `#[test]` so no other test allocates concurrently.
@@ -112,7 +112,7 @@ fn parallel_parse_allocations(src: &str) {
   let ((allocs, reallocs), lockfile) = count(|| berry::parse(src).unwrap());
   assert_eq!(lockfile.__segments(), k);
   assert_eq!(lockfile.__spills(), 0, "no chunk outgrew its windows");
-  assert_eq!(allocs, 8, "fresh parallel parse: {k} chunks");
+  assert_eq!(allocs, 9, "fresh parallel parse: {k} chunks");
   assert_eq!(reallocs, 0, "fresh parallel parse: {k} chunks");
   drop(lockfile);
 
@@ -148,7 +148,7 @@ fn high_core_pool_allocations(
       let ((allocs, reallocs), lockfile) = count(|| berry::parse(input).unwrap());
       assert_eq!(lockfile.__segments(), k, "{name}: 64-thread segments");
       assert_eq!(lockfile.__spills(), 0, "{name}: 64-thread spills");
-      assert_eq!(allocs, 8, "{name}: fresh 64-thread parse ({k} chunks)");
+      assert_eq!(allocs, 9, "{name}: fresh 64-thread parse ({k} chunks)");
       assert_eq!(reallocs, 0, "{name}: fresh 64-thread reallocs ({k} chunks)");
       drop(lockfile);
 
@@ -203,7 +203,7 @@ fn compact_parse_allocations(pools: &mut Vec<rayon::ThreadPool>) {
   let ((allocs, reallocs), lockfile) = count(|| options.parse(&workspace).unwrap());
   assert_eq!(
     (allocs, reallocs),
-    (12, 0),
+    (13, 0),
     "fresh zero-copy workspace derivation"
   );
   assert_eq!(lockfile.__spills(), 0);
@@ -278,6 +278,10 @@ fn workspace_hydration_allocation_scaling() {
 
 #[test]
 fn allocation_counts() {
+  // Barrier all global pool threads before counting: small fixtures also use
+  // the global pool, and freshly spawned worker threads allocate while booting.
+  rayon::broadcast(|_| {});
+
   let mut buffers = Buffers::new();
   let all_fixtures = fixtures();
   for (name, src) in &all_fixtures {
@@ -293,10 +297,10 @@ fn allocation_counts() {
     assert_eq!(lockfile.len(), entries);
     buffers = lockfile.into_buffers();
 
-    // A fresh parse: the segment list and the seven table buffers, none of
-    // which grows.
+    // A fresh parse: the segment list and the eight standard table buffers,
+    // none of which grows.
     let ((allocs, reallocs), lockfile) = count(|| berry::parse(src).unwrap());
-    assert_eq!(allocs, 8, "{name}: fresh parse");
+    assert_eq!(allocs, 9, "{name}: fresh parse");
     assert_eq!(reallocs, 0, "{name}: fresh parse reallocated");
     drop(lockfile);
   }
@@ -305,7 +309,7 @@ fn allocation_counts() {
   parallel_parse_allocations(&large_input);
   let small = format!("{HEAD}\"a@npm:1\":\n  version: 1\n");
   let ((allocs, _), _) = count(|| berry::parse(&small).unwrap());
-  assert_eq!(allocs, 8, "small parse");
+  assert_eq!(allocs, 9, "small parse");
 
   let graph = format!(
     "{}{}",
@@ -321,7 +325,7 @@ fn allocation_counts() {
   assert_eq!(lockfile.__spills(), 0);
   drop(lockfile);
   let ((allocs, reallocs), lockfile) = count(|| options.parse(&graph).unwrap());
-  assert_eq!((allocs, reallocs), (12, 0), "fresh graph parse");
+  assert_eq!((allocs, reallocs), (13, 0), "fresh graph parse");
   assert_eq!(lockfile.__spills(), 0);
   drop(lockfile);
   let mut buffers = Buffers::new();

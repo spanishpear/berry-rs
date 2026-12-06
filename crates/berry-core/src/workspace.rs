@@ -8,7 +8,7 @@ use crate::graph::WorkspacePath;
 use crate::ident::Locator;
 use crate::lockfile::Lockfile;
 use crate::pipeline::Segment;
-use crate::scan::{MAX_INPUT_LEN, NameRange, Span, Text, len32};
+use crate::record::{MAX_INPUT_LEN, NameRange, RowRange, Span, Text};
 use crate::table::Slabs;
 use rayon::prelude::*;
 use std::borrow::Borrow;
@@ -639,9 +639,7 @@ fn plan_workspace<S: WorkspaceEdgeSource + ?Sized>(
   if edges.rows.is_empty() {
     return Ok(None);
   }
-  let written = deps
-    .get(rec.deps.0 as usize..rec.deps.1 as usize)
-    .unwrap_or(&[]);
+  let written = rec.deps.slice(deps);
   let sorted = written
     .windows(2)
     .all(|pair| pair[0].name.get(text) < pair[1].name.get(text));
@@ -787,10 +785,8 @@ impl Lockfile<'_> {
       let mut rebuilt = Vec::with_capacity(previous.len() + added);
       let mut pending = planned.into_iter().peekable();
       for (index, rec) in entries.iter_mut().enumerate() {
-        let written = previous
-          .get(rec.deps.0 as usize..rec.deps.1 as usize)
-          .unwrap_or(&[]);
-        let start = len32(rebuilt.len());
+        let written = rec.deps.slice(&previous);
+        let start = rebuilt.len();
         if pending.peek().is_some_and(|entry| entry.index == index) {
           if let Some(entry) = pending.next() {
             let mut written_at = 0;
@@ -813,7 +809,7 @@ impl Lockfile<'_> {
         } else {
           rebuilt.extend_from_slice(written);
         }
-        rec.deps = (start, len32(rebuilt.len()));
+        rec.deps = RowRange::new(start, rebuilt.len());
       }
       *deps = rebuilt;
     }

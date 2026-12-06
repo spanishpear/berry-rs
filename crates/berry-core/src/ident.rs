@@ -6,6 +6,7 @@
 //! and every derived part (scope, name, protocol, selector) is computed on
 //! access with the same rules as berry 0.6.
 
+use crate::record::ByteLen;
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -174,17 +175,26 @@ impl fmt::Display for Range<'_> {
   }
 }
 
-/// Known protocols supported by Yarn descriptors
+/// Known protocols supported by Yarn descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Protocol {
+  /// Standard npm registry range or version (`npm:...`).
   Npm,
+  /// Local workspace relative path or semver range (`workspace:...`).
   Workspace,
+  /// Applied package patch (`patch:...`).
   Patch,
+  /// Git repository reference (`git:...`, `git+ssh:...`, `git+https:...`).
   Git,
+  /// Tarball or directory copy from disk (`file:...`).
   File,
+  /// Directory tree mounted without copying (`portal:...`).
   Portal,
+  /// Generator script executed at fetch time (`exec:...`).
   Exec,
+  /// Raw symlink to a local path (`link:...`).
   Link,
+  /// Unrecognised or implicit protocol.
   Unknown,
 }
 
@@ -287,22 +297,23 @@ impl<'a> Range<'a> {
 pub struct Descriptor<'a> {
   /// Lockfile text from the start of the name to the end of the range.
   text: &'a str,
-  /// Length of the name at the start of `text`.
-  name_len: u32,
-  /// Start of the range within `text` (`>= name_len`).
-  range_start: u32,
+  /// Byte length of the name at the start of `text`.
+  name_len: ByteLen,
+  /// Byte offset of the range within `text` (`>= name_len`).
+  range_offset: ByteLen,
 }
 
 impl<'a> Descriptor<'a> {
-  /// `text` runs from the name's start to the range's end; the name is
-  /// `text[..name_len]` and the range `text[range_start..]`.
+  /// Construct from `text` spanning from the name's start to the range's end,
+  /// where the name occupies `text[..name_len]` and the range `text[range_offset..]`.
   #[inline]
-  pub(crate) fn from_text(text: &'a str, name_len: u32, range_start: u32) -> Self {
-    debug_assert!(name_len <= range_start && range_start as usize <= text.len());
+  pub(crate) fn from_text(text: &'a str, name_len: ByteLen, range_offset: ByteLen) -> Self {
+    debug_assert!(name_len <= range_offset);
+    debug_assert!(range_offset.as_usize() <= text.len());
     Self {
       text,
       name_len,
-      range_start,
+      range_offset,
     }
   }
 
@@ -310,14 +321,14 @@ impl<'a> Descriptor<'a> {
   #[inline]
   #[must_use]
   pub fn ident(&self) -> Ident<'a> {
-    Ident::new(self.text.get(..self.name_len as usize).unwrap_or(""))
+    Ident::new(self.text.get(..self.name_len.as_usize()).unwrap_or(""))
   }
 
   /// The raw range string, e.g. `"npm:^1.0.0"`.
   #[inline]
   #[must_use]
   pub fn range(&self) -> &'a str {
-    self.text.get(self.range_start as usize..).unwrap_or("")
+    self.text.get(self.range_offset.as_usize()..).unwrap_or("")
   }
 
   /// The range split into protocol and selector.
@@ -334,8 +345,8 @@ impl<'a> Descriptor<'a> {
   #[inline]
   #[must_use]
   pub fn raw(&self) -> Option<&'a str> {
-    let n = self.name_len as usize;
-    (self.range_start as usize == n + 1 && self.text.as_bytes().get(n) == Some(&b'@'))
+    let n = self.name_len.as_usize();
+    (self.range_offset.as_usize() == n + 1 && self.text.as_bytes().get(n) == Some(&b'@'))
       .then_some(self.text)
   }
 }
@@ -474,8 +485,9 @@ mod tests {
 
   #[test]
   fn descriptor_parts_raw_and_display() {
+    let len = ByteLen::from_usize;
     // Entry key: name and range adjacent.
-    let d = Descriptor::from_text("@s/a@npm:^1", 4, 5);
+    let d = Descriptor::from_text("@s/a@npm:^1", len(4), len(5));
     assert_eq!(d.ident().as_str(), "@s/a");
     assert_eq!(d.range(), "npm:^1");
     assert_eq!(d.raw(), Some("@s/a@npm:^1"));
@@ -483,7 +495,7 @@ mod tests {
     assert_eq!(d.range_struct().protocol(), Protocol::Npm);
     // Dependency line: `"@s/a": "npm:^1` (quotes and colon between).
     let text = "@s/a\": \"npm:^1";
-    let dep = Descriptor::from_text(text, 4, 8);
+    let dep = Descriptor::from_text(text, len(4), len(8));
     assert_eq!(dep.range(), "npm:^1");
     assert_eq!(dep.raw(), None);
     assert_eq!(dep.to_string(), "@s/a@npm:^1");
@@ -494,9 +506,9 @@ mod tests {
     dep.hash(&mut h2);
     assert_eq!(h1.finish(), h2.finish());
     // Name ending in '@'-free text followed by ':' is never raw.
-    assert_eq!(Descriptor::from_text("a: b", 1, 3).raw(), None);
+    assert_eq!(Descriptor::from_text("a: b", len(1), len(3)).raw(), None);
     // Out-of-range offsets never panic.
-    let bad = Descriptor::from_text("ab", 1, 2);
+    let bad = Descriptor::from_text("ab", len(1), len(2));
     assert_eq!((bad.ident().as_str(), bad.range()), ("a", ""));
     assert_ne!(format!("{bad:?}"), "");
   }
@@ -523,13 +535,14 @@ mod tests {
         pub range: Range<'a>,
       }
     }
-    let d = Descriptor::from_text("@s/a@npm:^1", 4, 5);
+    let len = ByteLen::from_usize;
+    let d = Descriptor::from_text("@s/a@npm:^1", len(4), len(5));
     assert_eq!(
       format!("{d:?}"),
       "Descriptor { ident: Ident { scope: Some(\"@s\"), name: \"a\" }, \
        range: Range { raw: \"npm:^1\", protocol_sep_index: Some(3) } }"
     );
-    let dep = Descriptor::from_text("a\": \"*", 1, 5);
+    let dep = Descriptor::from_text("a\": \"*", len(1), len(5));
     assert_eq!(
       format!("{dep:?}"),
       "Descriptor { ident: Ident { scope: None, name: \"a\" }, \

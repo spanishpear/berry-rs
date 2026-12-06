@@ -44,6 +44,11 @@
 //! ----
 //! This project is not affiliated with Yarn or the Yarn team.
 #![deny(clippy::all)]
+#![warn(
+  missing_docs,
+  clippy::undocumented_unsafe_blocks,
+  clippy::unnecessary_safety_comment
+)]
 
 mod derive;
 mod error;
@@ -53,6 +58,7 @@ pub mod ident;
 mod lockfile;
 mod options;
 mod pipeline;
+mod record;
 mod scan;
 mod semver_range;
 mod table;

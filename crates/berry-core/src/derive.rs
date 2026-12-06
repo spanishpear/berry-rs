@@ -7,7 +7,7 @@
 use crate::error::{Error, ErrorKind};
 use crate::options::CompactFeatures;
 use crate::pipeline::Segment;
-use crate::scan::{EntryRec, MAX_INPUT_LEN, NameRange, Span, len32};
+use crate::record::{EntryRec, MAX_INPUT_LEN, NameRange, Span};
 use crate::semver_range;
 use crate::table::{ResolutionWindows, Slabs};
 
@@ -52,11 +52,11 @@ pub fn resolutions(
     if segment.arena.is_empty() {
       continue;
     }
-    let shift = len32(arena.len());
+    let shift = arena.len();
     if shift != 0 {
       for rec in slabs.entries_mut(&mut segment.tabs) {
-        if rec.resolution != Span::NONE && rec.resolution.start as usize > src.len() {
-          rec.resolution.start += shift;
+        if rec.resolution != Span::NONE && rec.resolution.start.as_usize() > src.len() {
+          rec.resolution.start = rec.resolution.start.shift_by(shift);
         }
       }
     }
@@ -103,10 +103,8 @@ fn derive_entries(
     if rec.resolution != Span::NONE {
       continue;
     }
-    let key = descs
-      .get(rec.descs.0 as usize..rec.descs.1 as usize)
-      .unwrap_or(&[]);
-    let offset = key.first().map_or(0, |d| d.name.start as usize);
+    let key = rec.descs.slice(descs);
+    let offset = key.first().map_or(0, |d| d.name.start.as_usize());
     let underivable = || Error::new(ErrorKind::UnderivableResolution, offset);
     if key
       .iter()
@@ -123,8 +121,8 @@ fn derive_entries(
           })
           .ok_or_else(underivable)?;
         rec.resolution = Span::new(
-          descriptor.name.start as usize,
-          (descriptor.range.start + descriptor.range.len) as usize,
+          descriptor.name.start.as_usize(),
+          descriptor.range.end_usize(),
         );
       }
     } else if compact.npm_resolutions() {
@@ -454,7 +452,7 @@ mod tests {
       segments.iter().map(|seg| seg.tabs.spills()).sum::<usize>(),
       spills
     );
-    let text = crate::scan::Text::new(&src, &arena);
+    let text = crate::record::Text::new(&src, &arena);
     for segment in &segments[..run.used] {
       for rec in slabs.entries(&segment.tabs) {
         assert_eq!(rec.resolution.get(text), "pkg@npm:1");
