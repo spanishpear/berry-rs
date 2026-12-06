@@ -1,5 +1,5 @@
 use super::{Overrides, VirtualId};
-use crate::scan::{NameRange, Text, VirtualRec};
+use crate::record::{NameRange, Text, VirtualRec};
 use std::fmt;
 use std::iter::FusedIterator;
 
@@ -88,7 +88,7 @@ impl<'l> Virtuals<'l> {
       .items
       .iter()
       .rev()
-      .find(|row| row.name.get(self.text) == id)
+      .find(|row| row.name.eq_str(self.text, id))
       .map(|row| virtual_overrides(self.text, self.overrides, row))
   }
 }
@@ -131,11 +131,7 @@ fn virtual_overrides<'l>(
   overrides: &'l [NameRange],
   row: &VirtualRec,
 ) -> Overrides<'l> {
-  let (start, end) = row.overrides;
-  Overrides::new(
-    text,
-    overrides.get(start as usize..end as usize).unwrap_or(&[]),
-  )
+  Overrides::new(text, row.overrides.slice(overrides))
 }
 
 /// Iterator over a borrowed list of [`VirtualInstance`] values.
@@ -205,7 +201,7 @@ impl fmt::Debug for VirtualIter<'_> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::scan::Span;
+  use crate::record::{RowRange, Span};
 
   fn row(src: &str, line: &str, occurrence: usize) -> NameRange {
     let start = src.match_indices(line).nth(occurrence).unwrap().0;
@@ -216,11 +212,11 @@ mod tests {
     }
   }
 
-  fn virtual_rec(src: &str, id: &str, occurrence: usize, range: (u32, u32)) -> VirtualRec {
+  fn virtual_rec(src: &str, id: &str, occurrence: usize, range: (usize, usize)) -> VirtualRec {
     let start = src.match_indices(id).nth(occurrence).unwrap().0;
     VirtualRec {
       name: Span::new(start, start + id.len()),
-      overrides: range,
+      overrides: RowRange::new(range.0, range.1),
     }
   }
 

@@ -1,17 +1,31 @@
 //! Restore compact resolutions without copying the original lockfile text.
 //!
-//! Workspace locators borrow a path descriptor. Registry locators are built
-//! in reusable per-segment arenas, then joined into the lockfile's arena.
-//! Only initialized entry rows are mutated; all other span tables stay put.
+//! Workspace locators borrow an existing path descriptor in place. Registry
+//! locators are measured in parallel across segments from cached span lengths,
+//! reserved once in the lockfile's shared arena, and written directly into
+//! disjoint slices of `arena` at their final virtual [`Span`] offsets with
+//! zero intermediate `String` allocations, reallocations, or sequential shifts.
 
 use crate::error::{Error, ErrorKind};
 use crate::options::CompactFeatures;
 use crate::pipeline::Segment;
-use crate::scan::{EntryRec, MAX_INPUT_LEN, NameRange, Span, len32};
+use crate::record::{ArenaLen, ByteOffset, EntryRec, MAX_INPUT_LEN, NameRange, Span};
 use crate::semver_range;
-use crate::table::{ResolutionWindows, Slabs};
+use crate::table::{EntryRowWindows, Slabs};
+use core::mem::MaybeUninit;
+
+/// Byte length of the `"workspace:"` protocol prefix.
+const WORKSPACE_PREFIX_LEN: usize = "workspace:".len();
+
+/// Byte length of the `"@npm:"` synthetic resolution separator.
+const NPM_PROTOCOL_LEN: usize = "@npm:".len();
+
+/// Below this synthetic byte volume (or on a single-thread pool), materialize
+/// `npmResolutions` sequentially without spawning a second Rayon fork-join wave.
+const PARALLEL_WRITE_MIN_BYTES: usize = 16 * 1024;
 
 /// Whether a `workspace:` selector names a path rather than a version range.
+#[inline]
 pub fn is_workspace_path(selector: &str) -> bool {
   selector.contains('/')
     || selector == "."
@@ -26,130 +40,350 @@ pub fn resolutions(
   segments: &mut [Segment],
   arena: &mut String,
 ) -> Result<(), Error> {
+  arena.clear();
   if !compact.workspace_resolutions() && !compact.npm_resolutions() {
+    for seg in segments {
+      seg.derived = ArenaLen::ZERO;
+    }
     return Ok(());
-  }
-  for segment in segments.iter_mut() {
-    segment.arena.clear();
-  }
-  if let Some(error) = derive_segments(src, compact, segments, slabs.resolution_windows()) {
-    return Err(error);
   }
 
   let base = src.len().saturating_add(1);
+  let pass1_err = measure_segments(src, compact, segments, slabs.descs_windows());
   let total = segments
     .iter()
-    .fold(0usize, |total, seg| total.saturating_add(seg.arena.len()));
-  arena.clear();
-  if total == 0 {
+    .fold(ArenaLen::ZERO, |acc, seg| acc.saturating_add(seg.derived));
+
+  if let Some(error) = pass1_err {
+    if checked_end(base, total, 0).is_err() {
+      return Err(first_sequential_error(src, compact, slabs, segments, base).unwrap_or(error));
+    }
+    return Err(error);
+  }
+
+  if total.is_empty() {
     return Ok(());
   }
-  checked_end(base, total, 0)?;
-  // `reserve` takes an amount beyond the current length, not capacity.
-  // Clearing preserves capacity, so an equally sized next parse allocates nothing.
-  arena.reserve(total);
-  for segment in segments {
-    if segment.arena.is_empty() {
-      continue;
-    }
-    let shift = len32(arena.len());
-    if shift != 0 {
-      for rec in slabs.entries_mut(&mut segment.tabs) {
-        if rec.resolution != Span::NONE && rec.resolution.start as usize > src.len() {
-          rec.resolution.start += shift;
-        }
+  if checked_end(base, total, 0).is_err() {
+    return Err(
+      first_sequential_error(src, compact, slabs, segments, base)
+        .unwrap_or_else(|| Error::new(ErrorKind::InputTooLarge, 0)),
+    );
+  }
+
+  let total_bytes = total.as_usize();
+  arena.reserve(total_bytes);
+  if total_bytes <= PARALLEL_WRITE_MIN_BYTES || rayon::current_num_threads() <= 1 {
+    for seg in segments {
+      if seg.derived.is_empty() {
+        continue;
       }
+      let (entries, descs) = slabs.entries_and_descs_mut(&mut seg.tabs);
+      write_entries_sequential(src, entries, descs, base, arena);
     }
-    arena.push_str(&segment.arena);
-    segment.arena.clear();
+    assert_eq!(
+      arena.len(),
+      total_bytes,
+      "derived arena byte count mismatch"
+    );
+    return Ok(());
+  }
+
+  // SAFETY: `write_segments` partitions `&mut spare[..total_bytes]` exhaustively by
+  // each segment's exact `derived` byte count, `write_entries` asserts
+  // `pos == out.len()` before returning, and every byte written comes from
+  // validated `&str` slices of `src` plus ASCII `b"@npm:"`. If anything
+  // panicked before `set_len`, `vec.len()` remains `0`.
+  unsafe {
+    let vec = arena.as_mut_vec();
+    write_segments(
+      src,
+      segments,
+      slabs.descs_windows(),
+      base,
+      0,
+      &mut vec.spare_capacity_mut()[..total_bytes],
+    );
+    vec.set_len(total_bytes);
   }
   Ok(())
 }
 
-/// Keep source-order error selection regardless of which worker finishes first.
-fn derive_segments(
+/// Resolve workspace locators, validate registry entries, and compute exact
+/// synthetic byte counts per segment while keeping earliest error order.
+fn measure_segments(
   src: &str,
   compact: CompactFeatures,
   segments: &mut [Segment],
-  windows: ResolutionWindows<'_>,
+  windows: EntryRowWindows<'_>,
 ) -> Option<Error> {
   match segments {
     [] => None,
     [segment] => {
       let (entries, descs) = windows.rows(&mut segment.tabs);
-      derive_entries(src, compact, entries, descs, &mut segment.arena).err()
+      match measure_entries(src, compact, entries, descs) {
+        Ok(len) => {
+          segment.derived = len;
+          None
+        }
+        Err((partial, err)) => {
+          segment.derived = partial;
+          Some(err)
+        }
+      }
     }
     _ => {
       let (left, right) = segments.split_at_mut(segments.len() / 2);
       let (lw, rw) = windows.split_at(&right[0].tabs);
       let (left_error, right_error) = rayon::join(
-        || derive_segments(src, compact, left, lw),
-        || derive_segments(src, compact, right, rw),
+        || measure_segments(src, compact, left, lw),
+        || measure_segments(src, compact, right, rw),
       );
       left_error.or(right_error)
     }
   }
 }
 
-fn derive_entries(
+/// Derivation action required for a single lockfile entry.
+enum EntryAction {
+  /// Entry already carries `resolution:` or requires no derivation under `compact`.
+  Skip,
+  /// Assign this zero-copy workspace locator span into `rec.resolution`.
+  Workspace(Span),
+  /// Reserve and materialize `bytes` of synthetic `@npm:<version>` text.
+  Npm(usize),
+}
+
+/// Single source of truth classifying one entry's compact resolution action.
+#[inline]
+fn classify_entry(
+  src: &str,
+  compact: CompactFeatures,
+  rec: &EntryRec,
+  descs: &[NameRange],
+) -> Result<(EntryAction, ByteOffset), Error> {
+  if rec.resolution != Span::NONE {
+    return Ok((EntryAction::Skip, ByteOffset::ZERO));
+  }
+  let key = rec.descs.slice(descs);
+  let offset = key.first().map_or(ByteOffset::ZERO, |d| d.name.start);
+  if has_workspace_descriptor(src, key) {
+    if !compact.workspace_resolutions() {
+      return Ok((EntryAction::Skip, offset));
+    }
+    let descriptor = find_workspace_path_descriptor(src, key)
+      .ok_or_else(|| Error::new(ErrorKind::UnderivableResolution, offset.as_usize()))?;
+    let span = Span::new(
+      descriptor.name.start.as_usize(),
+      descriptor.range.end_usize(),
+    );
+    return Ok((EntryAction::Workspace(span), offset));
+  }
+  if compact.npm_resolutions() {
+    let (Some(first), true) = (key.first(), rec.version != Span::NONE) else {
+      return Err(Error::new(
+        ErrorKind::UnderivableResolution,
+        offset.as_usize(),
+      ));
+    };
+    let entry_bytes = first
+      .name
+      .len
+      .as_usize()
+      .saturating_add(NPM_PROTOCOL_LEN)
+      .saturating_add(rec.version.len.as_usize());
+    return Ok((EntryAction::Npm(entry_bytes), offset));
+  }
+  Ok((EntryAction::Skip, offset))
+}
+
+/// Measure synthetic `npmResolutions` byte volume for one segment, assigning
+/// zero-copy `workspaceResolutions` spans in place and marking `npmResolutions`
+/// entries with [`Span::PENDING_NPM`] so the write pass never re-classifies.
+fn measure_entries(
   src: &str,
   compact: CompactFeatures,
   entries: &mut [EntryRec],
   descs: &[NameRange],
-  arena: &mut String,
-) -> Result<(), Error> {
-  let base = src.len().saturating_add(1);
+) -> Result<ArenaLen, (ArenaLen, Error)> {
+  let mut derived = ArenaLen::ZERO;
   for rec in entries {
-    if rec.resolution != Span::NONE {
-      continue;
-    }
-    let key = descs
-      .get(rec.descs.0 as usize..rec.descs.1 as usize)
-      .unwrap_or(&[]);
-    let offset = key.first().map_or(0, |d| d.name.start as usize);
-    let underivable = || Error::new(ErrorKind::UnderivableResolution, offset);
-    if key
-      .iter()
-      .any(|d| d.range.get_src(src).starts_with("workspace:"))
-    {
-      if compact.workspace_resolutions() {
-        let descriptor = key
-          .iter()
-          .find(|d| {
-            d.range
-              .get_src(src)
-              .strip_prefix("workspace:")
-              .is_some_and(is_workspace_path)
-          })
-          .ok_or_else(underivable)?;
-        rec.resolution = Span::new(
-          descriptor.name.start as usize,
-          (descriptor.range.start + descriptor.range.len) as usize,
-        );
+    match classify_entry(src, compact, rec, descs) {
+      Ok((EntryAction::Skip, _)) => {}
+      Ok((EntryAction::Workspace(span), _)) => rec.resolution = span,
+      Ok((EntryAction::Npm(bytes), _)) => {
+        rec.resolution = Span::PENDING_NPM;
+        derived = derived.saturating_add_bytes(bytes);
       }
-    } else if compact.npm_resolutions() {
-      let (Some(first), Some(version)) = (key.first(), rec.version.opt_src(src)) else {
-        return Err(underivable());
-      };
-      let name = first.name.get_src(src);
-      let start = arena.len();
-      let end = start
-        .saturating_add(name.len())
-        .saturating_add(5)
-        .saturating_add(version.len());
-      checked_end(base, end, offset)?;
-      arena.push_str(name);
-      arena.push_str("@npm:");
-      arena.push_str(version);
-      rec.resolution = Span::new(base + start, base + end);
+      Err(err) => return Err((derived, err)),
     }
   }
-  Ok(())
+  Ok(derived)
+}
+
+/// Sequential fast path for small arenas or single-threaded pools.
+fn write_entries_sequential(
+  src: &str,
+  entries: &mut [EntryRec],
+  descs: &[NameRange],
+  base: usize,
+  arena: &mut String,
+) {
+  for rec in entries {
+    if rec.resolution != Span::PENDING_NPM {
+      continue;
+    }
+    let name = rec.descs.slice(descs)[0].name.get_src(src);
+    let version = rec.version.get_src(src);
+    let start = arena.len();
+    arena.push_str(name);
+    arena.push_str("@npm:");
+    arena.push_str(version);
+    rec.resolution = Span::new(base + start, base + arena.len());
+  }
+}
+
+/// Parallel Pass 2: materialize `name + "@npm:" + version` directly into each
+/// non-empty segment's disjoint slice of `arena`, pruning zero-byte subtrees.
+fn write_segments(
+  src: &str,
+  segments: &mut [Segment],
+  windows: EntryRowWindows<'_>,
+  base: usize,
+  arena_offset: usize,
+  out: &mut [MaybeUninit<u8>],
+) {
+  if out.is_empty() {
+    return;
+  }
+  match segments {
+    [] => unreachable!(),
+    [segment] => {
+      let (entries, descs) = windows.rows(&mut segment.tabs);
+      write_entries(src, entries, descs, base + arena_offset, out);
+    }
+    _ => {
+      let (left, right) = segments.split_at_mut(segments.len() / 2);
+      let left_len = left
+        .iter()
+        .fold(0usize, |acc, seg| acc + seg.derived.as_usize());
+      let (left_out, right_out) = out.split_at_mut(left_len);
+      let (lw, rw) = windows.split_at(&right[0].tabs);
+      match (left_out.is_empty(), right_out.is_empty()) {
+        (true, false) => write_segments(src, right, rw, base, arena_offset, right_out),
+        (false, true) => write_segments(src, left, lw, base, arena_offset, left_out),
+        (false, false) => {
+          rayon::join(
+            || write_segments(src, left, lw, base, arena_offset, left_out),
+            || {
+              write_segments(src, right, rw, base, arena_offset + left_len, right_out);
+            },
+          );
+        }
+        (true, true) => unreachable!(),
+      }
+    }
+  }
+}
+
+/// Materialize [`Span::PENDING_NPM`] entries for one segment into `out`.
+fn write_entries(
+  src: &str,
+  entries: &mut [EntryRec],
+  descs: &[NameRange],
+  seg_base: usize,
+  out: &mut [MaybeUninit<u8>],
+) {
+  let mut pos = 0usize;
+  for rec in entries {
+    if rec.resolution != Span::PENDING_NPM {
+      continue;
+    }
+    let name = rec.descs.slice(descs)[0].name.get_src(src).as_bytes();
+    let version = rec.version.get_src(src).as_bytes();
+    let start = pos;
+    put_bytes(out, &mut pos, name);
+    put_bytes(out, &mut pos, b"@npm:");
+    put_bytes(out, &mut pos, version);
+    rec.resolution = Span::new(seg_base + start, seg_base + pos);
+  }
+  assert_eq!(pos, out.len(), "segment derived byte count mismatch");
+}
+
+/// Copy `bytes` into `out[*pos..*pos + bytes.len()]` and advance `*pos`.
+#[inline]
+fn put_bytes(out: &mut [MaybeUninit<u8>], pos: &mut usize, bytes: &[u8]) {
+  let end = *pos + bytes.len();
+  let dst = &mut out[*pos..end];
+  // SAFETY: `bytes` and `dst` both have length `bytes.len()`, `MaybeUninit<u8>`
+  // has layout identical to `u8`, and `bytes` borrows immutable `src` or
+  // `'static` `b"@npm:"` disjoint from `out`.
+  unsafe {
+    core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_mut_ptr().cast::<u8>(), bytes.len());
+  }
+  *pos = end;
+}
+
+/// Return `true` when any descriptor range begins with `"workspace:"`,
+/// rejecting shorter ranges from cached [`NameRange`] lengths without touching `src`.
+#[inline]
+fn has_workspace_descriptor(src: &str, key: &[NameRange]) -> bool {
+  let bytes = src.as_bytes();
+  key.iter().any(|d| {
+    d.range.len.as_usize() >= WORKSPACE_PREFIX_LEN
+      && bytes[d.range.start.as_usize()..].starts_with(b"workspace:")
+  })
+}
+
+/// Locate the first `workspace:` descriptor whose selector names a workspace path.
+#[inline]
+fn find_workspace_path_descriptor<'a>(src: &str, key: &'a [NameRange]) -> Option<&'a NameRange> {
+  key.iter().find(|d| {
+    d.range.len.as_usize() > WORKSPACE_PREFIX_LEN
+      && d
+        .range
+        .get_src(src)
+        .strip_prefix("workspace:")
+        .is_some_and(is_workspace_path)
+  })
+}
+
+/// Cold sequential replay used only when total derived bytes exceed `MAX_INPUT_LEN`
+/// to report the exact earliest source-order `InputTooLarge` or `UnderivableResolution` offset.
+#[cold]
+fn first_sequential_error(
+  src: &str,
+  compact: CompactFeatures,
+  slabs: &mut Slabs,
+  segments: &mut [Segment],
+  base: usize,
+) -> Option<Error> {
+  let mut cursor = ArenaLen::ZERO;
+  for seg in segments {
+    let (entries, descs) = slabs.entries_and_descs_mut(&mut seg.tabs);
+    for rec in entries {
+      if rec.resolution == Span::PENDING_NPM {
+        rec.resolution = Span::NONE;
+      }
+      match classify_entry(src, compact, rec, descs) {
+        Ok((EntryAction::Skip | EntryAction::Workspace(_), _)) => {}
+        Ok((EntryAction::Npm(bytes), offset)) => {
+          cursor = cursor.saturating_add_bytes(bytes);
+          if let Err(err) = checked_end(base, cursor, offset.as_usize()) {
+            return Some(err);
+          }
+        }
+        Err(err) => return Some(err),
+      }
+    }
+  }
+  None
 }
 
 /// Check the virtual address space before any synthetic text is appended.
-fn checked_end(base: usize, len: usize, offset: usize) -> Result<(), Error> {
-  if base.saturating_add(len) > MAX_INPUT_LEN {
+#[inline]
+fn checked_end(base: usize, len: ArenaLen, offset: usize) -> Result<(), Error> {
+  if base.saturating_add(len.as_usize()) > MAX_INPUT_LEN {
     Err(Error::new(ErrorKind::InputTooLarge, offset))
   } else {
     Ok(())
@@ -359,7 +593,7 @@ mod tests {
       assert_eq!(error.kind(), ErrorKind::UnderivableResolution);
       assert_eq!(error.offset(), bad.find(name).unwrap());
       assert_eq!(buffers.arena, "");
-      assert!(buffers.segs.iter().all(|seg| seg.arena.is_empty()));
+      assert!(buffers.segs.iter().all(|seg| seg.derived.is_empty()));
       let lf = ParseOptions::extended()
         .parse_with(&good, &mut buffers)
         .unwrap();
@@ -408,14 +642,14 @@ mod tests {
 
   #[test]
   fn address_bounds_include_the_separator_without_overflow() {
-    assert!(checked_end(MAX_INPUT_LEN, 0, 7).is_ok());
+    assert!(checked_end(MAX_INPUT_LEN, ArenaLen::ZERO, 7).is_ok());
     for (base, len) in [
       (MAX_INPUT_LEN, 1),
       (MAX_INPUT_LEN - 3, 4),
       (usize::MAX, 1),
       (1, usize::MAX),
     ] {
-      let error = checked_end(base, len, 7).unwrap_err();
+      let error = checked_end(base, ArenaLen::ZERO.saturating_add_bytes(len), 7).unwrap_err();
       assert_eq!(error.kind(), ErrorKind::InputTooLarge);
       assert_eq!(error.offset(), 7);
     }
@@ -454,11 +688,38 @@ mod tests {
       segments.iter().map(|seg| seg.tabs.spills()).sum::<usize>(),
       spills
     );
-    let text = crate::scan::Text::new(&src, &arena);
+    let text = crate::record::Text::new(&src, &arena);
     for segment in &segments[..run.used] {
       for rec in slabs.entries(&segment.tabs) {
         assert_eq!(rec.resolution.get(text), "pkg@npm:1");
       }
     }
+  }
+
+  #[test]
+  fn sequential_overflow_replay_preserves_explicit_workspace_resolutions() {
+    let src = source(
+      "workspaceResolutions, npmResolutions",
+      "\"app@workspace:^\":\n  resolution: \"app@workspace:packages/app\"\n\npkg@npm:1:\n  version: 1.0.0\n",
+    );
+    let mut buffers = Buffers::new();
+    let run = crate::pipeline::run(
+      &src,
+      &mut buffers.slabs,
+      &mut buffers.segs,
+      Plan::Auto,
+      ParseOptions::extended(),
+    )
+    .unwrap();
+    let near_limit_base = MAX_INPUT_LEN - 4;
+    let err = first_sequential_error(
+      &src,
+      run.pre.compact,
+      &mut buffers.slabs,
+      &mut buffers.segs[..run.used],
+      near_limit_base,
+    )
+    .unwrap();
+    assert_eq!(err.kind(), ErrorKind::InputTooLarge);
   }
 }

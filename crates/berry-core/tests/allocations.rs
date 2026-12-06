@@ -2,7 +2,7 @@
 //! allocator.
 //!
 //! * `parse_with` + recycled buffers: zero allocations.
-//! * `parse`: a constant number (the segment list and the seven table
+//! * `parse`: a constant number (the segment list and the eight standard table
 //!   buffers), independent of the number of entries, chunks and threads.
 //!
 //! Everything runs in one `#[test]` so no other test allocates concurrently.
@@ -112,7 +112,7 @@ fn parallel_parse_allocations(src: &str) {
   let ((allocs, reallocs), lockfile) = count(|| berry::parse(src).unwrap());
   assert_eq!(lockfile.__segments(), k);
   assert_eq!(lockfile.__spills(), 0, "no chunk outgrew its windows");
-  assert_eq!(allocs, 8, "fresh parallel parse: {k} chunks");
+  assert_eq!(allocs, 9, "fresh parallel parse: {k} chunks");
   assert_eq!(reallocs, 0, "fresh parallel parse: {k} chunks");
   drop(lockfile);
 
@@ -148,7 +148,7 @@ fn high_core_pool_allocations(
       let ((allocs, reallocs), lockfile) = count(|| berry::parse(input).unwrap());
       assert_eq!(lockfile.__segments(), k, "{name}: 64-thread segments");
       assert_eq!(lockfile.__spills(), 0, "{name}: 64-thread spills");
-      assert_eq!(allocs, 8, "{name}: fresh 64-thread parse ({k} chunks)");
+      assert_eq!(allocs, 9, "{name}: fresh 64-thread parse ({k} chunks)");
       assert_eq!(reallocs, 0, "{name}: fresh 64-thread reallocs ({k} chunks)");
       drop(lockfile);
 
@@ -203,7 +203,7 @@ fn compact_parse_allocations(pools: &mut Vec<rayon::ThreadPool>) {
   let ((allocs, reallocs), lockfile) = count(|| options.parse(&workspace).unwrap());
   assert_eq!(
     (allocs, reallocs),
-    (12, 0),
+    (13, 0),
     "fresh zero-copy workspace derivation"
   );
   assert_eq!(lockfile.__spills(), 0);
@@ -216,6 +216,17 @@ fn compact_parse_allocations(pools: &mut Vec<rayon::ThreadPool>) {
       .unwrap();
     pool.broadcast(|_| {});
     pool.install(|| {
+      // Fresh parallel compact parse: segment list + 12 graph slabs + 1 shared
+      // resolution arena, with zero per-segment String growth or reallocations.
+      let ((fresh_allocs, fresh_reallocs), fresh) = count(|| options.parse(&large).unwrap());
+      assert_eq!(
+        (fresh_allocs, fresh_reallocs),
+        (14, 0),
+        "fresh compact parse on {threads} threads"
+      );
+      assert_eq!(fresh.__spills(), 0);
+      drop(fresh);
+
       let mut buffers = Buffers::new();
       buffers = options
         .parse_with(&large, &mut buffers)
@@ -257,7 +268,7 @@ fn compact_parse_allocations(pools: &mut Vec<rayon::ThreadPool>) {
   }
 }
 
-fn workspace_hydration_allocation_scaling() {
+fn workspace_hydration_allocation_scaling(pools: &mut Vec<rayon::ThreadPool>) {
   let src = HEAD.replace(
     "  cacheKey: 10\n\n",
     "  cacheKey: 10\n  instanceGraph: 1\n  compactLockfile: workspaceEdges\n\n",
@@ -271,13 +282,52 @@ fn workspace_hydration_allocation_scaling() {
     count(|| lockfile.with_workspace_edges_using(&provider).unwrap());
   assert_eq!(hydrated.entry(0).unwrap().dependencies().len(), 1000);
   assert!(
-    allocs + reallocs < 80,
+    allocs + reallocs < 48,
     "hydrating 1000 edges allocated {allocs} times and reallocated {reallocs} times"
   );
+
+  // Hydrating many workspaces pools scratch and chunk storage instead of
+  // allocating per workspace.
+  let mut multi_src = HEAD.replace(
+    "  cacheKey: 10\n\n",
+    "  cacheKey: 10\n  instanceGraph: 1\n  compactLockfile: workspaceEdges\n\n",
+  );
+  let mut multi_provider = BTreeMap::new();
+  for i in 0..200 {
+    writeln!(
+      multi_src,
+      "\"app{i}@workspace:packages/app{i}\":\n  resolution: \"app{i}@workspace:packages/app{i}\"\n"
+    )
+    .unwrap();
+    multi_provider.insert(
+      format!("packages/app{i}"),
+      vec![("localA", "workspace:^"), ("localB", "workspace:*")],
+    );
+  }
+  let single_thread_pool = rayon::ThreadPoolBuilder::new()
+    .num_threads(1)
+    .build()
+    .unwrap();
+  single_thread_pool.broadcast(|_| {});
+  single_thread_pool.install(|| {
+    let lf = berry::ParseOptions::extended().parse(&multi_src).unwrap();
+    let ((m_allocs, m_reallocs), hydrated) =
+      count(|| lf.with_workspace_edges_using(&multi_provider).unwrap());
+    assert_eq!(hydrated.len(), 200);
+    assert!(
+      m_allocs + m_reallocs < 32,
+      "hydrating 200 workspaces allocated {m_allocs} times and reallocated {m_reallocs} times"
+    );
+  });
+  pools.push(single_thread_pool);
 }
 
 #[test]
 fn allocation_counts() {
+  // Barrier all global pool threads before counting: small fixtures also use
+  // the global pool, and freshly spawned worker threads allocate while booting.
+  rayon::broadcast(|_| {});
+
   let mut buffers = Buffers::new();
   let all_fixtures = fixtures();
   for (name, src) in &all_fixtures {
@@ -293,10 +343,10 @@ fn allocation_counts() {
     assert_eq!(lockfile.len(), entries);
     buffers = lockfile.into_buffers();
 
-    // A fresh parse: the segment list and the seven table buffers, none of
-    // which grows.
+    // A fresh parse: the segment list and the eight standard table buffers,
+    // none of which grows.
     let ((allocs, reallocs), lockfile) = count(|| berry::parse(src).unwrap());
-    assert_eq!(allocs, 8, "{name}: fresh parse");
+    assert_eq!(allocs, 9, "{name}: fresh parse");
     assert_eq!(reallocs, 0, "{name}: fresh parse reallocated");
     drop(lockfile);
   }
@@ -305,7 +355,7 @@ fn allocation_counts() {
   parallel_parse_allocations(&large_input);
   let small = format!("{HEAD}\"a@npm:1\":\n  version: 1\n");
   let ((allocs, _), _) = count(|| berry::parse(&small).unwrap());
-  assert_eq!(allocs, 8, "small parse");
+  assert_eq!(allocs, 9, "small parse");
 
   let graph = format!(
     "{}{}",
@@ -321,7 +371,7 @@ fn allocation_counts() {
   assert_eq!(lockfile.__spills(), 0);
   drop(lockfile);
   let ((allocs, reallocs), lockfile) = count(|| options.parse(&graph).unwrap());
-  assert_eq!((allocs, reallocs), (12, 0), "fresh graph parse");
+  assert_eq!((allocs, reallocs), (13, 0), "fresh graph parse");
   assert_eq!(lockfile.__spills(), 0);
   drop(lockfile);
   let mut buffers = Buffers::new();
@@ -349,7 +399,7 @@ fn allocation_counts() {
   // asynchronous worker-thread teardown never overlaps a counted section.
   let mut pools = Vec::new();
   compact_parse_allocations(&mut pools);
-  workspace_hydration_allocation_scaling();
+  workspace_hydration_allocation_scaling(&mut pools);
   high_core_pool_allocations(&large_input, &all_fixtures, &mut pools);
   drop(pools);
 }

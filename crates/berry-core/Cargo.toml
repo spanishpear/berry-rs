@@ -19,8 +19,8 @@ serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 default             = []
 workspace-manifests = ["dep:serde", "dep:serde_json"]
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# mincore(2): is a mapped lockfile already in the page cache (parse_file)?
+[target.'cfg(unix)'.dependencies]
+# mincore(2) on Linux (parse_file) and openat(2) on Unix (workspace/fs.rs).
 libc = { workspace = true }
 
 [lints]

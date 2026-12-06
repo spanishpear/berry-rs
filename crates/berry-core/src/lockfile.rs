@@ -4,11 +4,31 @@
 use crate::error::Error;
 use crate::options::{CompactFeatures, InstanceGraphVersion, ParseOptions};
 use crate::pipeline::{self, Segment};
-use crate::scan::{Preamble, Text};
+use crate::record::{ArenaLen, ByteOffset, EntryRec, Text};
+use crate::scan::Preamble;
 use crate::table::{SegTabs, Slabs};
 use crate::view::EntryView;
 use std::fmt;
 use std::iter::FusedIterator;
+
+/// Marker for byte containers whose [`AsRef::as_ref`] returns the exact same
+/// byte sequence across repeated calls and across ownership moves without mutation.
+///
+/// # Safety
+///
+/// Implementors must guarantee that repeated `self.as_ref()` calls yield
+/// identical bytes unless `self` is mutably accessed, and moving `self` by
+/// value preserves those exact bytes.
+pub unsafe trait StableBytes: AsRef<[u8]> {}
+
+// SAFETY: Shared byte slices are immutable and copy/move without altering their referent.
+unsafe impl StableBytes for &[u8] {}
+
+// SAFETY: `Vec<u8>::as_ref` returns its heap buffer unchanged across immutable borrows and moves.
+unsafe impl StableBytes for Vec<u8> {}
+
+// SAFETY: `Mmap::as_ref` returns the same mapping (under `parse_file`'s no-concurrent-write contract).
+unsafe impl StableBytes for memmap2::Mmap {}
 
 /// Where the lockfile text lives.
 pub enum Source<'a> {
@@ -22,6 +42,7 @@ pub enum Source<'a> {
 }
 
 impl Source<'_> {
+  /// Borrow the underlying validated UTF-8 lockfile text.
   #[inline]
   pub fn as_str(&self) -> &str {
     match self {
@@ -63,10 +84,11 @@ impl Buffers {
     Self::default()
   }
 
+  /// Reset segment windows, read buffer, and synthetic arena while keeping capacity.
   pub(crate) fn clear(&mut self) {
     for s in &mut self.segs {
       s.tabs.clear();
-      s.arena.clear();
+      s.derived = ArenaLen::ZERO;
     }
     self.text.clear();
     self.arena.clear();
@@ -128,11 +150,12 @@ pub struct Lockfile<'a> {
   pub(crate) segs: Vec<Segment>,
   pub(crate) used: usize,
   len: usize,
-  entries_end: u32,
-  rest_offset: u32,
+  entries_end: ByteOffset,
+  rest_offset: ByteOffset,
 }
 
 impl<'a> Lockfile<'a> {
+  /// Parse `src` into a [`Lockfile`], recycling an owned buffer into `buffers` on error.
   pub(crate) fn parse(
     src: Source<'a>,
     buffers: &mut Buffers,
@@ -155,58 +178,89 @@ impl<'a> Lockfile<'a> {
     plan: pipeline::Plan<'_>,
     options: ParseOptions,
   ) -> Result<Self, (Error, Source<'a>)> {
-    match pipeline::run(
+    let run = match pipeline::run(
       src.as_str(),
       &mut buffers.slabs,
       &mut buffers.segs,
       plan,
       options,
     ) {
-      Ok(run) => {
-        let mut lockfile = Self {
-          src,
-          arena: std::mem::take(&mut buffers.arena),
-          pre: run.pre,
-          slabs: std::mem::take(&mut buffers.slabs),
-          segs: std::mem::take(&mut buffers.segs),
-          used: run.used,
-          len: run.len,
-          entries_end: run.entries_end,
-          rest_offset: run.rest_offset,
-        };
-        lockfile.arena.clear();
-        if let Err(error) = lockfile.derive_resolutions() {
-          let Self {
-            src,
-            arena,
-            slabs,
-            segs,
-            ..
-          } = lockfile;
-          buffers.arena = arena;
-          buffers.slabs = slabs;
-          buffers.segs = segs;
-          buffers.clear();
-          return Err((error, src));
-        }
-        Ok(lockfile)
-      }
+      Ok(run) => run,
       Err(e) => {
         buffers.clear();
-        Err((e, src))
+        return Err((e, src));
       }
-    }
+    };
+    Self::derive_and_build(src, Source::as_str, core::convert::identity, run, buffers)
   }
 
-  /// Restore resolutions requested by the compact metadata flags.
-  pub(crate) fn derive_resolutions(&mut self) -> Result<(), Error> {
-    crate::derive::resolutions(
-      self.src.as_str(),
-      self.pre.compact,
-      &mut self.slabs,
-      &mut self.segs[..self.used],
-      &mut self.arena,
+  /// Validate `raw` as UTF-8 fused with parallel chunk scanning, derive compact
+  /// resolutions, and convert `raw` into [`Source`] once every byte is proven UTF-8.
+  pub(crate) fn parse_raw<B: StableBytes>(
+    raw: B,
+    buffers: &mut Buffers,
+    options: ParseOptions,
+    into_source: fn(B) -> Source<'a>,
+  ) -> Result<Self, (Error, B)> {
+    let run = match pipeline::run_bytes(
+      raw.as_ref(),
+      &mut buffers.slabs,
+      &mut buffers.segs,
+      pipeline::Plan::Auto,
+      options,
+      true,
+    ) {
+      Ok(run) => run,
+      Err(e) => {
+        buffers.clear();
+        return Err((e, raw));
+      }
+    };
+    Self::derive_and_build(
+      raw,
+      |bytes| {
+        // SAFETY: `B: StableBytes` guarantees `bytes.as_ref()` returns the exact
+        // slice validated by `pipeline::run_bytes(..., true)` across `[..run.pre.body]`
+        // and every `'\n'`-aligned partition chunk covering `[run.pre.body..]`.
+        unsafe { std::str::from_utf8_unchecked(bytes.as_ref()) }
+      },
+      into_source,
+      run,
+      buffers,
     )
+  }
+
+  /// Derive compact resolutions into `buffers` and assemble [`Lockfile`],
+  /// clearing `buffers` and returning `carrier` untouched on error.
+  fn derive_and_build<C>(
+    carrier: C,
+    as_str: impl FnOnce(&C) -> &str,
+    into_source: fn(C) -> Source<'a>,
+    run: pipeline::Run,
+    buffers: &mut Buffers,
+  ) -> Result<Self, (Error, C)> {
+    buffers.arena.clear();
+    if let Err(error) = crate::derive::resolutions(
+      as_str(&carrier),
+      run.pre.compact,
+      &mut buffers.slabs,
+      &mut buffers.segs[..run.used],
+      &mut buffers.arena,
+    ) {
+      buffers.clear();
+      return Err((error, carrier));
+    }
+    Ok(Self {
+      src: into_source(carrier),
+      arena: std::mem::take(&mut buffers.arena),
+      pre: run.pre,
+      slabs: std::mem::take(&mut buffers.slabs),
+      segs: std::mem::take(&mut buffers.segs),
+      used: run.used,
+      len: run.len,
+      entries_end: run.entries_end,
+      rest_offset: run.rest_offset,
+    })
   }
 
   /// Give back the (cleared) storage for the next [`crate::parse_with`].
@@ -261,6 +315,7 @@ impl<'a> Lockfile<'a> {
     self.pre.compact
   }
 
+  /// Combined source and synthetic resolution text view.
   #[inline]
   pub(crate) fn text(&self) -> Text<'_> {
     Text::new(self.source(), &self.arena)
@@ -309,10 +364,10 @@ impl<'a> Lockfile<'a> {
     // The last segment starting at or before `i` (empty segments share the
     // base of the next one, so this lands on the one holding `i`).
     let s = segs
-      .partition_point(|s| s.base as usize <= i)
+      .partition_point(|s| s.base.as_usize() <= i)
       .checked_sub(1)?;
     let seg = &segs[s];
-    let rec = self.slabs.entries(&seg.tabs).get(i - seg.base as usize)?;
+    let rec = self.slabs.entries(&seg.tabs).get(i - seg.base.as_usize())?;
     Some(EntryView::new(self.text(), &self.slabs, &seg.tabs, rec))
   }
 
@@ -337,14 +392,17 @@ impl<'a> Lockfile<'a> {
   #[inline]
   #[must_use]
   pub const fn entries_end(&self) -> usize {
-    self.entries_end as usize
+    self.entries_end.as_usize()
   }
 
   /// The unparsed rest of the input, without leading whitespace: empty for
   /// a complete lockfile.
   #[must_use]
   pub fn remaining(&self) -> &str {
-    self.source().get(self.rest_offset as usize..).unwrap_or("")
+    self
+      .source()
+      .get(self.rest_offset.as_usize()..)
+      .unwrap_or("")
   }
 }
 
@@ -354,7 +412,7 @@ impl fmt::Debug for Lockfile<'_> {
       .field("metadata", &self.metadata())
       .field("entries", &self.len)
       .field("segments", &self.used)
-      .field("entries_end", &self.entries_end)
+      .field("entries_end", &self.entries_end.as_usize())
       .field("remaining_len", &self.remaining().len())
       .finish_non_exhaustive()
   }
@@ -368,7 +426,7 @@ impl<'l> IntoIterator for &'l Lockfile<'_> {
   }
 }
 
-type Run<'l> = (&'l SegTabs, std::slice::Iter<'l, crate::scan::EntryRec>);
+type Run<'l> = (&'l SegTabs, std::slice::Iter<'l, EntryRec>);
 
 /// Iterator over the entries of a [`Lockfile`], in file order.
 #[derive(Clone)]

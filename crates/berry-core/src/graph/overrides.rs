@@ -1,6 +1,6 @@
 use super::VirtualId;
 use crate::ident::{Ident, Locator};
-use crate::scan::{NameRange, Text};
+use crate::record::{NameRange, Text};
 use std::fmt;
 use std::iter::FusedIterator;
 
@@ -174,7 +174,7 @@ impl<'l> Overrides<'l> {
       .items
       .iter()
       .rev()
-      .find(|row| row.name.get(self.text) == name)
+      .find(|row| row.name.eq_str(self.text, name))
       .map(|row| OverrideTarget(row.range.get(self.text)))
   }
 }
@@ -268,7 +268,7 @@ impl fmt::Debug for OverrideIter<'_> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::scan::Span;
+  use crate::record::Span;
 
   fn row(src: &str, line: &str, occurrence: usize) -> NameRange {
     let start = src.match_indices(line).nth(occurrence).unwrap().0;

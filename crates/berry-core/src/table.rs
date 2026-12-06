@@ -3,17 +3,46 @@
 //! Each kind has one [`Slab`] for all segments. Before the scan every
 //! segment gets a window of each slab ([`Slabs::place`]); the workers then
 //! write their windows in parallel through disjoint `&mut` slices. A parse
-//! thus allocates seven buffers whatever the number of chunks or threads,
-//! and none when the buffers are reused. A table that outgrows its window
-//! moves to its own `Vec` (the spill).
+//! thus allocates eight standard buffers (or twelve with instance-graph
+//! tables) whatever the number of chunks or threads, and none when the
+//! buffers are reused. A table that outgrows its window moves to its own
+//! `Vec` (the spill).
 //!
 //! Slabs are never initialized as a whole, so unused window capacity is
 //! never touched. Borrowing initialized rows, shared or mutable, uses the
 //! invariant on [`Win`] to avoid copying them out of their windows.
 
-use crate::scan::{EntryRec, GraphRec, NameRange, PackedMeta, Span, VirtualRec};
+use crate::record::{EntryRec, ExtrasRec, GraphRec, MetaRec, NameRange, VirtualRec};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Monotonic generation tag associating [`SegTabs`] windows with a [`Slabs`] allocation.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SlabEpoch(u64);
+
+/// Source of slab epochs; `0` ([`SlabEpoch::default`]) means "never placed".
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+impl SlabEpoch {
+  /// Allocate a fresh non-zero epoch.
+  #[inline]
+  fn next() -> Self {
+    Self(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed))
+  }
+
+  /// Return `true` once this slab pool has been assigned an epoch.
+  #[inline]
+  const fn is_placed(self) -> bool {
+    self.0 != 0
+  }
+
+  /// Return `true` when both epochs are placed (`!= 0`) and identical.
+  #[inline]
+  const fn matches(self, other: Self) -> bool {
+    self.is_placed() && self.0 == other.0
+  }
+}
 
 /// # Safety
 ///
@@ -34,9 +63,6 @@ unsafe fn assume_init_mut<T>(s: &mut [MaybeUninit<T>]) -> &mut [T] {
   // initialization, and the exclusive input borrow covers the output slice.
   unsafe { &mut *(std::ptr::from_mut(s) as *mut [T]) }
 }
-
-/// Source of slab epochs; 0 means "never placed".
-static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// One segment's part of one table: the window `[off, off + cap)` of its
 /// slab, or `spill` once the window overflowed.
@@ -81,15 +107,15 @@ impl<T> Win<T> {
   /// Borrow initialized rows in a disjoint part of the owning slab.
   fn get_mut<'w>(
     &'w mut self,
-    epoch: u64,
-    tabs_epoch: u64,
+    epoch: SlabEpoch,
+    tabs_epoch: SlabEpoch,
     base: usize,
     window: &'w mut [MaybeUninit<T>],
   ) -> &'w mut [T] {
     if self.spilled {
       return &mut self.spill;
     }
-    if epoch == 0 || tabs_epoch != epoch {
+    if !epoch.matches(tabs_epoch) {
       return &mut [];
     }
     let Some(start) = self.off.checked_sub(base) else {
@@ -162,9 +188,9 @@ impl<T: Copy> Drop for Table<'_, T> {
 }
 
 /// Number of tables in each segment.
-pub const TABLES: usize = 11;
+pub const TABLES: usize = 12;
 
-/// Defines the per-kind structs, so that the eleven kinds are listed once.
+/// Defines the per-kind structs, so that the twelve kinds are listed once.
 macro_rules! tables {
   ($($name:ident: $t:ty),* $(,)?) => {
     /// The tables of one segment while it is scanned.
@@ -176,7 +202,7 @@ macro_rules! tables {
     #[derive(Debug, Default)]
     pub struct SegTabs {
       /// Epoch of the [`Slabs`] the windows were placed in.
-      epoch: u64,
+      epoch: SlabEpoch,
       $($name: Win<$t>,)*
     }
 
@@ -197,7 +223,7 @@ macro_rules! tables {
       /// Open the tables, empty. A window of `wins` that is not exactly
       /// this segment's is not used (the table then spills).
       pub fn open<'w>(&'w mut self, wins: Wins<'w>) -> Index<'w> {
-        let ok = self.epoch != 0 && self.epoch == wins.epoch;
+        let ok = self.epoch.matches(wins.epoch);
         Index {
           $($name: {
             let w = &mut self.$name;
@@ -214,7 +240,7 @@ macro_rules! tables {
 
     /// Mutable windows of every slab over consecutive segments.
     pub struct Wins<'w> {
-      epoch: u64,
+      epoch: SlabEpoch,
       /// Slab offset of the first element of each slice.
       base: Offsets,
       $($name: &'w mut [MaybeUninit<$t>],)*
@@ -228,7 +254,7 @@ macro_rules! tables {
     impl<'w> Wins<'w> {
       pub fn none() -> Self {
         Self {
-          epoch: 0,
+          epoch: SlabEpoch::default(),
           base: Offsets::default(),
           $($name: &mut [],)*
         }
@@ -255,7 +281,7 @@ macro_rules! tables {
     /// The table buffers of a parse.
     #[derive(Default)]
     pub struct Slabs {
-      epoch: u64,
+      epoch: SlabEpoch,
       /// Next free offset of each slab while windows are placed.
       cursor: Offsets,
       $($name: Slab<$t>,)*
@@ -267,11 +293,11 @@ macro_rules! tables {
       /// its tables spill.
       pub fn begin(&mut self, want: [usize; TABLES]) {
         let [$($name),*] = want;
-        if self.epoch == 0 || $(self.$name.0.len() < $name)||* {
+        if !self.epoch.is_placed() || $(self.$name.0.len() < $name)||* {
           $(if self.$name.0.len() < $name {
             self.$name = Slab::with_len($name);
           })*
-          self.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+          self.epoch = SlabEpoch::next();
         }
         self.cursor = Offsets::default();
       }
@@ -336,8 +362,9 @@ tables! {
   deps: NameRange,
   peers: NameRange,
   bins: NameRange,
-  dmeta: (Span, PackedMeta),
-  pmeta: (Span, PackedMeta),
+  dmeta: MetaRec,
+  pmeta: MetaRec,
+  extras: ExtrasRec,
   odescs: NameRange,
   overrides: NameRange,
   virts: VirtualRec,
@@ -345,17 +372,44 @@ tables! {
 }
 
 impl Slabs {
-  /// Split entry mutation from descriptor reads without allocating or spilling.
-  pub fn resolution_windows(&mut self) -> ResolutionWindows<'_> {
-    ResolutionWindows {
+  /// Split mutable entry windows alongside shared descriptor windows for
+  /// parallel resolution updates without allocating or spilling.
+  pub fn descs_windows(&mut self) -> EntryRowWindows<'_> {
+    EntryRowWindows {
       epoch: self.epoch,
       base: 0,
       entries: &mut self.entries.0,
-      descs: &self.descs,
+      rows: &self.descs,
+      split_tabs: |tabs| (&mut tabs.entries, &tabs.descs),
+    }
+  }
+
+  /// Borrow one segment's mutable initialized entries alongside its shared descriptors.
+  pub fn entries_and_descs_mut<'w>(
+    &'w mut self,
+    tabs: &'w mut SegTabs,
+  ) -> (&'w mut [EntryRec], &'w [NameRange]) {
+    let entries = self
+      .entries
+      .get_mut(self.epoch, tabs.epoch, &mut tabs.entries);
+    let descs = self.descs.get(self.epoch, tabs.epoch, &tabs.descs);
+    (entries, descs)
+  }
+
+  /// Split mutable entry windows alongside shared dependency windows for
+  /// parallel workspace edge hydration without cloning or allocating range vectors.
+  pub fn deps_windows(&mut self) -> EntryRowWindows<'_> {
+    EntryRowWindows {
+      epoch: self.epoch,
+      base: 0,
+      entries: &mut self.entries.0,
+      rows: &self.deps,
+      split_tabs: |tabs| (&mut tabs.entries, &tabs.deps),
     }
   }
 
   /// Mutate a segment's initialized entry rows in place.
+  #[cfg(test)]
   pub fn entries_mut<'w>(&'w mut self, tabs: &'w mut SegTabs) -> &'w mut [EntryRec] {
     self
       .entries
@@ -363,18 +417,20 @@ impl Slabs {
   }
 }
 
-/// Disjoint entry storage and shared descriptor storage for resolution updates.
+/// Disjoint mutable entry storage paired with a shared [`NameRange`] slab for
+/// parallel per-segment updates.
 ///
 /// The slab epoch and absolute base are retained through every split, so
 /// even a foreign or incomplete window cannot expose uninitialized rows.
-pub struct ResolutionWindows<'w> {
-  epoch: u64,
+pub struct EntryRowWindows<'w> {
+  epoch: SlabEpoch,
   base: usize,
   entries: &'w mut [MaybeUninit<EntryRec>],
-  descs: &'w Slab<NameRange>,
+  rows: &'w Slab<NameRange>,
+  split_tabs: fn(&mut SegTabs) -> (&mut Win<EntryRec>, &Win<NameRange>),
 }
 
-impl<'w> ResolutionWindows<'w> {
+impl<'w> EntryRowWindows<'w> {
   /// Split before one segment's entry window for parallel mutation.
   pub fn split_at(self, at: &SegTabs) -> (Self, Self) {
     let offset = at
@@ -388,24 +444,29 @@ impl<'w> ResolutionWindows<'w> {
         epoch: self.epoch,
         base: self.base,
         entries: left,
-        descs: self.descs,
+        rows: self.rows,
+        split_tabs: self.split_tabs,
       },
       Self {
         epoch: self.epoch,
         base: self.base + offset,
         entries: right,
-        descs: self.descs,
+        rows: self.rows,
+        split_tabs: self.split_tabs,
       },
     )
   }
 
-  /// Borrow one segment's initialized entries and descriptors.
-  pub fn rows(self, tabs: &'w mut SegTabs) -> (&'w mut [EntryRec], &'w [NameRange]) {
-    let entries = tabs
-      .entries
-      .get_mut(self.epoch, tabs.epoch, self.base, self.entries);
-    let descs = self.descs.get(self.epoch, tabs.epoch, &tabs.descs);
-    (entries, descs)
+  /// Borrow one segment's initialized mutable entries and paired [`NameRange`] rows.
+  pub fn rows<'t>(self, tabs: &'t mut SegTabs) -> (&'t mut [EntryRec], &'t [NameRange])
+  where
+    'w: 't,
+  {
+    let tabs_epoch = tabs.epoch;
+    let (entries_win, rows_win) = (self.split_tabs)(tabs);
+    let entries = entries_win.get_mut(self.epoch, tabs_epoch, self.base, self.entries);
+    let rows = self.rows.get(self.epoch, tabs_epoch, rows_win);
+    (entries, rows)
   }
 }
 
@@ -429,11 +490,11 @@ impl<T> Slab<T> {
   }
 
   #[inline]
-  fn get<'a>(&'a self, epoch: u64, tabs_epoch: u64, w: &'a Win<T>) -> &'a [T] {
+  fn get<'a>(&'a self, epoch: SlabEpoch, tabs_epoch: SlabEpoch, w: &'a Win<T>) -> &'a [T] {
     if w.spilled {
       return &w.spill;
     }
-    if epoch == 0 || tabs_epoch != epoch {
+    if !epoch.matches(tabs_epoch) {
       return &[];
     }
     match self.0.get(w.off..w.off.saturating_add(w.len)) {
@@ -445,7 +506,12 @@ impl<T> Slab<T> {
   }
 
   /// Borrow only initialized rows, retaining both window and spill storage.
-  fn get_mut<'w>(&'w mut self, epoch: u64, tabs_epoch: u64, w: &'w mut Win<T>) -> &'w mut [T] {
+  fn get_mut<'w>(
+    &'w mut self,
+    epoch: SlabEpoch,
+    tabs_epoch: SlabEpoch,
+    w: &'w mut Win<T>,
+  ) -> &'w mut [T] {
     w.get_mut(epoch, tabs_epoch, 0, &mut self.0)
   }
 }
@@ -470,6 +536,7 @@ pub const fn wanted(bytes: usize, graph: bool) -> [usize; TABLES] {
     bytes / 128 + 32,
     bytes / 128 + 32,
     bytes / 128 + 32,
+    entries,
     odescs,
     overrides,
     virts,
@@ -477,41 +544,29 @@ pub const fn wanted(bytes: usize, graph: bool) -> [usize; TABLES] {
   ]
 }
 
-impl Slabs {
-  /// Move a segment's initialized rows into owned storage before hydrating
-  /// workspace edges. The original slab windows remain untouched.
-  pub(crate) fn workspace_rows<'w>(
-    &self,
-    tabs: &'w mut SegTabs,
-  ) -> (&'w mut Vec<EntryRec>, &'w mut Vec<NameRange>) {
-    let epoch = tabs.epoch;
-    let entries = &mut tabs.entries;
-    if !entries.spilled {
-      entries.spill = self.entries.get(self.epoch, epoch, entries).to_vec();
-      entries.spilled = true;
-    }
-    let deps = &mut tabs.deps;
-    if !deps.spilled {
-      deps.spill = self.deps.get(self.epoch, epoch, deps).to_vec();
-      deps.spilled = true;
-    }
-    (&mut entries.spill, &mut deps.spill)
+impl SegTabs {
+  /// Replace this segment's dependency rows with `rows`, leaving the slab window untouched.
+  pub fn replace_deps(&mut self, rows: Vec<NameRange>) {
+    self.deps.len = rows.len();
+    self.deps.spill = rows;
+    self.deps.spilled = true;
   }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::record::{ByteOffset, Span};
 
   #[test]
   fn graph_capacity_covers_small_and_dense_entries_without_standard_overhead() {
     for bytes in [0, 1, 120, 255, 4_000] {
       let normal = wanted(bytes, false);
       let graph = wanted(bytes, true);
-      assert_eq!(&normal[7..], &[0; 4]);
-      assert_eq!(&normal[..7], &graph[..7]);
-      assert_eq!(graph[10], graph[0]);
-      assert!(graph[7..].iter().all(|&capacity| capacity >= 16));
+      assert_eq!(&normal[8..], &[0; 4]);
+      assert_eq!(&normal[..8], &graph[..8]);
+      assert_eq!(graph[11], graph[0]);
+      assert!(graph[8..].iter().all(|&capacity| capacity >= 16));
     }
   }
 
@@ -524,32 +579,33 @@ mod tests {
 
   fn fill_entries(slabs: &mut Slabs, tabs: &mut SegTabs) {
     let src = "one@1:\n\nother@2:\n";
+    let end = ByteOffset::from_usize(src.len());
     let wins = slabs.wins_for(tabs);
     let mut index = tabs.open(wins);
     assert_eq!(
-      crate::scan::scan_range(src, 0, src.len(), &mut index, false),
-      crate::scan::Outcome::Reached(crate::scan::len32(src.len()))
+      crate::scan::scan_range(src.as_bytes(), ByteOffset::ZERO, end, &mut index, false),
+      crate::scan::Outcome::Reached(end)
     );
   }
 
-  fn rec(i: u32) -> NameRange {
+  fn rec(i: usize) -> NameRange {
     NameRange {
-      name: Span { start: i, len: 1 },
-      range: Span { start: i, len: 2 },
+      name: Span::new(i, i + 1),
+      range: Span::new(i, i + 2),
     }
   }
 
-  fn names(t: &[NameRange]) -> Vec<u32> {
-    t.iter().map(|r| r.name.start).collect()
+  fn names(t: &[NameRange]) -> Vec<usize> {
+    t.iter().map(|r| r.name.start.as_usize()).collect()
   }
 
   #[test]
   fn windows_fill_spill_and_read_back() {
     let mut slabs = Slabs::default();
     let mut segs: Vec<SegTabs> = (0..3).map(|_| SegTabs::default()).collect();
-    slabs.begin([0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0]);
+    slabs.begin([0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     for s in &mut segs {
-      slabs.place(s, [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+      slabs.place(s, [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
     {
       let (a, rest) = slabs.wins().split_at(&segs[1]);
@@ -577,9 +633,9 @@ mod tests {
     assert_eq!(names(slabs.deps(&segs[1])), [30]);
     assert_eq!(segs[1].spills(), 0);
     // A new layout in a larger slab invalidates the old placement.
-    slabs.begin([0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0]);
+    slabs.begin([0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut fresh = SegTabs::default();
-    slabs.place(&mut fresh, [0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0]);
+    slabs.place(&mut fresh, [0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(slabs.deps(&segs[0]), []);
     assert_eq!(slabs.deps(&fresh), []);
   }
@@ -588,14 +644,14 @@ mod tests {
   fn foreign_or_mismatched_windows_are_not_used() {
     let mut a = Slabs::default();
     let mut b = Slabs::default();
-    a.begin([0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
-    b.begin([0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+    a.begin([0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    b.begin([0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut t = SegTabs::default();
-    a.place(&mut t, [0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+    a.place(&mut t, [0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     t.open(b.wins()).deps.push(rec(7));
     assert_eq!(t.spills(), 1);
     assert_eq!(names(a.deps(&t)), [7]);
-    a.place(&mut t, [0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+    a.place(&mut t, [0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(t.spills(), 0);
     assert_eq!(b.deps(&t), []);
   }
@@ -603,10 +659,10 @@ mod tests {
   #[test]
   fn exhausted_or_failed_slabs_give_empty_windows() {
     let mut slabs = Slabs::default();
-    slabs.begin([0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+    slabs.begin([0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     let (mut first, mut second) = (SegTabs::default(), SegTabs::default());
-    slabs.place(&mut first, [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
-    slabs.place(&mut second, [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+    slabs.place(&mut first, [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    slabs.place(&mut second, [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     {
       let (w1, w2) = slabs.wins().split_at(&second);
       let (mut i1, mut i2) = (first.open(w1), second.open(w2));
@@ -616,9 +672,9 @@ mod tests {
     assert_eq!((first.spills(), second.spills()), (0, 1));
     assert_eq!(names(slabs.deps(&second)), [2]);
     let mut big = Slabs::default();
-    big.begin([0, 0, usize::MAX / 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+    big.begin([0, 0, usize::MAX / 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut t = SegTabs::default();
-    big.place(&mut t, [0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0]);
+    big.place(&mut t, [0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     {
       let w = big.wins_for(&t);
       t.open(w).deps.push(rec(3));
@@ -635,7 +691,7 @@ mod tests {
       slabs.place(tab, resolution_capacity(3, 3));
       fill_entries(&mut slabs, tab);
     }
-    let (left, right) = slabs.resolution_windows().split_at(&tabs[1]);
+    let (left, right) = slabs.descs_windows().split_at(&tabs[1]);
     let [first, second] = &mut tabs;
     std::thread::scope(|scope| {
       scope.spawn(|| {
@@ -668,7 +724,7 @@ mod tests {
     slabs.place(&mut spilled, resolution_capacity(1, 1));
     fill_entries(&mut slabs, &mut spilled);
     assert_eq!(spilled.spills(), 2);
-    let (entries, descs) = slabs.resolution_windows().rows(&mut spilled);
+    let (entries, descs) = slabs.descs_windows().rows(&mut spilled);
     entries[1].resolution = descs[1].name;
     assert_eq!(
       slabs.entries(&spilled)[1].resolution,
@@ -685,10 +741,10 @@ mod tests {
     let mut foreign = Slabs::default();
     foreign.begin(resolution_capacity(3, 3));
     assert_eq!(foreign.entries_mut(&mut tabs), []);
-    let (entries, descs) = foreign.resolution_windows().rows(&mut tabs);
+    let (entries, descs) = foreign.descs_windows().rows(&mut tabs);
     assert_eq!(entries, []);
     assert_eq!(descs, []);
-    let (empty, _) = slabs.resolution_windows().split_at(&tabs);
+    let (empty, _) = slabs.descs_windows().split_at(&tabs);
     assert_eq!(empty.rows(&mut tabs).0, []);
 
     // Replacing a slab changes its epoch, invalidating prior placements.

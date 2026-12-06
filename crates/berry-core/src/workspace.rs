@@ -1,31 +1,36 @@
 //! Restore compact workspace dependency edges from an injected source.
 //!
 //! Planning completes before any rows change, so provider errors or conflicts
-//! leave the lockfile untouched. Workspaces are planned independently across
-//! segments; the final span writes are deterministic.
+//! leave the lockfile untouched. Workspaces are planned in parallel worker
+//! chunks that pool scratch buffers, and the final arena and segment dependency
+//! updates commit deterministically in file order without cloning segment entry
+//! slabs or allocating intermediate range vectors.
+
+#[cfg(feature = "workspace-manifests")]
+mod fs;
+#[cfg(feature = "workspace-manifests")]
+mod json;
+#[cfg(test)]
+mod tests;
+
+#[cfg(feature = "workspace-manifests")]
+pub use fs::FsWorkspaceManifests;
+#[cfg(feature = "workspace-manifests")]
+pub use json::WorkspaceManifestSource;
 
 use crate::graph::WorkspacePath;
 use crate::ident::Locator;
 use crate::lockfile::Lockfile;
 use crate::pipeline::Segment;
-use crate::scan::{MAX_INPUT_LEN, NameRange, Span, Text, len32};
-use crate::table::Slabs;
+use crate::record::{ByteLen, ByteOffset, MAX_INPUT_LEN, NameRange, RowIdx, RowRange, Span, Text};
+use crate::table::{EntryRowWindows, Slabs};
 use rayon::prelude::*;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::io;
-#[cfg(feature = "workspace-manifests")]
-use std::path::Component;
 use std::path::{Path, PathBuf};
-
-#[cfg(feature = "workspace-manifests")]
-use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
-#[cfg(feature = "workspace-manifests")]
-use serde_json::value::RawValue;
-#[cfg(feature = "workspace-manifests")]
-use std::borrow::Cow;
 
 /// Failure while restoring workspace dependencies.
 #[derive(Debug)]
@@ -95,6 +100,63 @@ impl std::error::Error for WorkspaceEdgesError {
   }
 }
 
+/// Zero-cost segment index within `Lockfile::segs[..used]`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct SegmentIdx(u32);
+
+impl SegmentIdx {
+  /// Wrap a segment index bounded by `u32::MAX`.
+  #[inline]
+  fn from_usize(index: usize) -> Self {
+    Self(u32::try_from(index).expect("segment count fits in u32"))
+  }
+
+  /// Widen to `usize` for slice indexing.
+  #[inline]
+  const fn as_usize(self) -> usize {
+    self.0 as usize
+  }
+}
+
+/// Compact `(start, len)` byte slice within a worker staging string buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BufSpan {
+  start: ByteOffset,
+  len: ByteLen,
+}
+
+impl BufSpan {
+  /// Append `text` onto `buf` and return its staging span if within [`MAX_INPUT_LEN`].
+  #[inline]
+  fn try_push_into(buf: &mut String, text: &str) -> Option<Self> {
+    let start_usize = buf.len();
+    let len_usize = text.len();
+    let end_usize = start_usize.checked_add(len_usize)?;
+    if end_usize > MAX_INPUT_LEN {
+      return None;
+    }
+    let start = ByteOffset::from_usize(start_usize);
+    let len = ByteLen::from_usize(len_usize);
+    buf.push_str(text);
+    Some(Self { start, len })
+  }
+
+  /// Read this span out of its owning staging buffer.
+  #[inline]
+  fn get(self, buf: &str) -> &str {
+    let start = self.start.as_usize();
+    &buf[start..start + self.len.as_usize()]
+  }
+
+  /// Translate this staging-buffer span into a virtual [`Span`] anchored at `chunk_arena_base`.
+  #[inline]
+  const fn to_arena_span(self, chunk_arena_base: ByteOffset) -> Span {
+    let start = chunk_arena_base.as_usize() + self.start.as_usize();
+    Span::new(start, start + self.len.as_usize())
+  }
+}
+
 /// Collects borrowed workspace dependency names and ranges.
 ///
 /// The sink keeps only the last range for each name. Validation happens after
@@ -112,23 +174,31 @@ impl WorkspaceEdgeSink<'_> {
   /// copies names and workspace-prefixed values into reusable staging storage.
   pub fn push(&mut self, name: &str, range: &str) {
     if !range.starts_with("workspace:") {
-      let bytes = &self.edges.bytes;
-      self.edges.rows.retain(|edge| edge.name(bytes) != name);
+      if !self.edges.rows.is_empty() {
+        let bytes = &self.edges.bytes;
+        self
+          .edges
+          .rows
+          .retain(|edge| edge.name.len.as_usize() != name.len() || edge.name.get(bytes) != name);
+      }
       return;
     }
     if self.edges.rows.capacity() == 0 {
       self.edges.rows.reserve(16);
       self.edges.bytes.reserve(256);
     }
-    let start = self.edges.bytes.len();
-    self.edges.bytes.push_str(name);
-    let name = start..self.edges.bytes.len();
-    let start = self.edges.bytes.len();
-    self.edges.bytes.push_str(range);
+    let Some(name_span) = BufSpan::try_push_into(&mut self.edges.bytes, name) else {
+      self.edges.overflowed = true;
+      return;
+    };
+    let Some(range_span) = BufSpan::try_push_into(&mut self.edges.bytes, range) else {
+      self.edges.overflowed = true;
+      return;
+    };
     self.edges.rows.push(StagedEdge {
-      name,
-      range: start..self.edges.bytes.len(),
-      before: 0,
+      name: name_span,
+      range: range_span,
+      before: RowIdx::ZERO,
     });
   }
 }
@@ -147,6 +217,9 @@ pub trait WorkspaceEdgeSource: Sync {
   /// Stream dependency names and ranges for one workspace into `sink`.
   ///
   /// Borrowed strings need only remain valid for the duration of each `push`.
+  ///
+  /// # Errors
+  ///
   /// Return an error if the source cannot provide this workspace's edges.
   fn collect_workspace_edges(
     &self,
@@ -155,6 +228,7 @@ pub trait WorkspaceEdgeSource: Sync {
   ) -> Result<(), WorkspaceEdgesError>;
 }
 
+/// Construct a not-found [`WorkspaceEdgesError::Io`] for an unmapped `workspace`.
 fn missing(workspace: WorkspacePath<'_>) -> WorkspaceEdgesError {
   WorkspaceEdgesError::Io {
     path: workspace.as_path().join("package.json"),
@@ -162,6 +236,7 @@ fn missing(workspace: WorkspacePath<'_>) -> WorkspaceEdgesError {
   }
 }
 
+/// Forward every `(name, range)` pair in `pairs` into `sink`.
 fn collect_pairs<N: AsRef<str>, R: AsRef<str>>(pairs: &[(N, R)], sink: &mut WorkspaceEdgeSink<'_>) {
   for (name, range) in pairs {
     sink.push(name.as_ref(), range.as_ref());
@@ -246,8 +321,6 @@ where
   }
 }
 
-// Preserve the original Vec-returning closure adapter for existing callers.
-// Implement WorkspaceEdgeSource directly to stream from a borrowed callback.
 impl<F> WorkspaceEdgeSource for F
 where
   F: for<'a> Fn(WorkspacePath<'a>) -> Result<Vec<(String, String)>, WorkspaceEdgesError> + Sync,
@@ -264,340 +337,111 @@ where
   }
 }
 
-/// Supplies the raw `package.json` text of a workspace.
-///
-/// Implementations must be safe to call concurrently. Parsing and precedence
-/// of dependency fields are handled by the library.
-#[cfg(feature = "workspace-manifests")]
-pub trait WorkspaceManifestSource: Sync {
-  /// Path to report in I/O, JSON, or conflict errors.
-  fn manifest_path(&self, workspace: WorkspacePath<'_>) -> PathBuf {
-    workspace.as_path().join("package.json")
-  }
-
-  /// Read one manifest; borrowed text need only live for this call.
-  fn read_manifest(&self, workspace: WorkspacePath<'_>) -> io::Result<Cow<'_, str>>;
-}
-
-/// Read workspace manifests relative to a project root.
-///
-/// The workspace path is a relative label, not a filesystem sandbox.
-/// Validate untrusted lockfiles before using this filesystem adapter.
-#[cfg(feature = "workspace-manifests")]
-#[derive(Debug, Clone)]
-pub struct FsWorkspaceManifests {
-  root: PathBuf,
-}
-
-#[cfg(feature = "workspace-manifests")]
-impl FsWorkspaceManifests {
-  /// Set the project root used to resolve workspace paths.
-  pub fn new(root: impl Into<PathBuf>) -> Self {
-    Self { root: root.into() }
-  }
-
-  /// The configured project root.
-  #[must_use]
-  pub fn root(&self) -> &Path {
-    &self.root
-  }
-}
-
-#[cfg(feature = "workspace-manifests")]
-impl WorkspaceManifestSource for FsWorkspaceManifests {
-  fn manifest_path(&self, workspace: WorkspacePath<'_>) -> PathBuf {
-    self.root.join(workspace.as_path()).join("package.json")
-  }
-
-  fn read_manifest(&self, workspace: WorkspacePath<'_>) -> io::Result<Cow<'_, str>> {
-    let mut depth = 0usize;
-    for component in workspace.as_path().components() {
-      match component {
-        Component::Normal(_) => depth += 1,
-        Component::ParentDir if depth > 0 => depth -= 1,
-        Component::CurDir => {}
-        Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-          return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "workspace path escapes the project root",
-          ));
-        }
-      }
-    }
-    std::fs::read_to_string(self.manifest_path(workspace)).map(Cow::Owned)
-  }
-}
-
-#[cfg(feature = "workspace-manifests")]
-impl WorkspaceManifestSource for BTreeMap<String, String> {
-  fn read_manifest(&self, workspace: WorkspacePath<'_>) -> io::Result<Cow<'_, str>> {
-    self
-      .get(workspace.as_str())
-      .map(|value| Cow::Borrowed(value.as_str()))
-      .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "workspace manifest not found"))
-  }
-}
-
-#[cfg(feature = "workspace-manifests")]
-impl<S: BuildHasher + Sync> WorkspaceManifestSource for HashMap<String, String, S> {
-  fn read_manifest(&self, workspace: WorkspacePath<'_>) -> io::Result<Cow<'_, str>> {
-    self
-      .get(workspace.as_str())
-      .map(|value| Cow::Borrowed(value.as_str()))
-      .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "workspace manifest not found"))
-  }
-}
-
-#[cfg(feature = "workspace-manifests")]
-impl WorkspaceManifestSource for BTreeMap<&str, &str> {
-  fn read_manifest(&self, workspace: WorkspacePath<'_>) -> io::Result<Cow<'_, str>> {
-    self
-      .get(workspace.as_str())
-      .map(|value| Cow::Borrowed(*value))
-      .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "workspace manifest not found"))
-  }
-}
-
-#[cfg(feature = "workspace-manifests")]
-impl<F> WorkspaceManifestSource for F
-where
-  F: for<'a> Fn(WorkspacePath<'a>) -> io::Result<String> + Sync,
-{
-  fn read_manifest(&self, workspace: WorkspacePath<'_>) -> io::Result<Cow<'_, str>> {
-    self(workspace).map(Cow::Owned)
-  }
-}
-
-#[cfg(feature = "workspace-manifests")]
-struct ManifestEdges<'m, M: ?Sized>(&'m M);
-
-#[cfg(feature = "workspace-manifests")]
-impl<M: WorkspaceManifestSource + ?Sized> WorkspaceEdgeSource for ManifestEdges<'_, M> {
-  fn manifest_path(&self, workspace: WorkspacePath<'_>) -> PathBuf {
-    self.0.manifest_path(workspace)
-  }
-
-  fn collect_workspace_edges(
-    &self,
-    workspace: WorkspacePath<'_>,
-    sink: &mut WorkspaceEdgeSink<'_>,
-  ) -> Result<(), WorkspaceEdgesError> {
-    let manifest = self
-      .0
-      .read_manifest(workspace)
-      .map_err(|source| WorkspaceEdgesError::Io {
-        path: self.manifest_path(workspace),
-        source,
-      })?;
-    extract_workspace_edges(&manifest, || self.manifest_path(workspace), sink)
-  }
-}
-
-#[cfg(feature = "workspace-manifests")]
-fn extract_workspace_edges(
-  manifest: &str,
-  path: impl Fn() -> PathBuf,
-  sink: &mut WorkspaceEdgeSink<'_>,
-) -> Result<(), WorkspaceEdgesError> {
-  let malformed = |detail| WorkspaceEdgesError::Manifest {
-    path: path(),
-    detail,
-  };
-  let fields: ManifestFields<'_> =
-    serde_json::from_str(manifest).map_err(|error| malformed(error.to_string()))?;
-  for (field, raw) in [
-    ("dependencies", fields.dependencies),
-    ("optionalDependencies", fields.optional_dependencies),
-    ("devDependencies", fields.dev_dependencies),
-  ] {
-    let Some(raw) = raw else {
-      continue;
-    };
-    if !raw.get().trim_start().starts_with('{') {
-      return Err(malformed(format!("{field} must be an object")));
-    }
-    let mut rows: DependencyRows<'_> =
-      serde_json::from_str(raw.get()).map_err(|error| malformed(error.to_string()))?;
-    // JSON objects keep only the final value of a duplicate key. Check types
-    // only after deduplication, so overwritten malformed values do not fail.
-    rows
-      .0
-      .sort_unstable_by(|left, right| left.0.0.cmp(&right.0.0).then_with(|| right.2.cmp(&left.2)));
-    rows.0.dedup_by(|left, right| left.0.0 == right.0.0);
-    for (name, raw, _) in rows.0 {
-      let range: JsonStr<'_> = serde_json::from_str(raw.get())
-        .map_err(|_| malformed(format!("{field}.{} must be a string", name.0)))?;
-      sink.push(&name.0, &range.0);
-    }
-  }
-  Ok(())
-}
-
-#[cfg(feature = "workspace-manifests")]
-struct JsonStr<'de>(Cow<'de, str>);
-
-#[cfg(feature = "workspace-manifests")]
-impl<'de> serde::Deserialize<'de> for JsonStr<'de> {
-  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    struct StrVisitor;
-
-    impl<'de> Visitor<'de> for StrVisitor {
-      type Value = JsonStr<'de>;
-
-      fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a string")
-      }
-
-      fn visit_borrowed_str<E: serde::de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
-        Ok(JsonStr(Cow::Borrowed(value)))
-      }
-
-      fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(JsonStr(Cow::Owned(value.to_owned())))
-      }
-
-      fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-        Ok(JsonStr(Cow::Owned(value)))
-      }
-    }
-
-    deserializer.deserialize_str(StrVisitor)
-  }
-}
-
-#[cfg(feature = "workspace-manifests")]
-struct DependencyRows<'de>(Vec<(JsonStr<'de>, &'de RawValue, usize)>);
-
-#[cfg(feature = "workspace-manifests")]
-impl<'de> serde::Deserialize<'de> for DependencyRows<'de> {
-  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    struct RowsVisitor;
-
-    impl<'de> Visitor<'de> for RowsVisitor {
-      type Value = DependencyRows<'de>;
-
-      fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a dependency object")
-      }
-
-      fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let mut rows = Vec::with_capacity(map.size_hint().unwrap_or(16));
-        while let Some(name) = map.next_key::<JsonStr<'de>>()? {
-          rows.push((name, map.next_value::<&'de RawValue>()?, rows.len()));
-        }
-        Ok(DependencyRows(rows))
-      }
-    }
-
-    deserializer.deserialize_map(RowsVisitor)
-  }
-}
-
-#[cfg(feature = "workspace-manifests")]
-#[derive(Default)]
-struct ManifestFields<'de> {
-  dependencies: Option<&'de RawValue>,
-  optional_dependencies: Option<&'de RawValue>,
-  dev_dependencies: Option<&'de RawValue>,
-}
-
-#[cfg(feature = "workspace-manifests")]
-impl<'de> serde::Deserialize<'de> for ManifestFields<'de> {
-  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    struct FieldsVisitor;
-
-    impl<'de> Visitor<'de> for FieldsVisitor {
-      type Value = ManifestFields<'de>;
-
-      fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a package.json object")
-      }
-
-      fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let mut fields = ManifestFields::default();
-        while let Some(name) = map.next_key::<JsonStr<'de>>()? {
-          match name.0.as_ref() {
-            "dependencies" => fields.dependencies = Some(map.next_value()?),
-            "optionalDependencies" => fields.optional_dependencies = Some(map.next_value()?),
-            "devDependencies" => fields.dev_dependencies = Some(map.next_value()?),
-            _ => {
-              map.next_value::<IgnoredAny>()?;
-            }
-          }
-        }
-        Ok(fields)
-      }
-    }
-
-    deserializer.deserialize_map(FieldsVisitor)
-  }
-}
-
-#[derive(Debug)]
+/// One validated dependency edge staged inside a [`StagedEdges`] or [`ChunkPlan`] buffer.
+#[derive(Clone, Copy, Debug)]
 struct StagedEdge {
-  name: std::ops::Range<usize>,
-  range: std::ops::Range<usize>,
-  before: usize,
+  name: BufSpan,
+  range: BufSpan,
+  /// Insertion index within the entry's existing lockfile `dependencies` slice.
+  before: RowIdx,
 }
 
-impl StagedEdge {
-  fn name<'a>(&self, bytes: &'a str) -> &'a str {
-    &bytes[self.name.clone()]
-  }
-
-  fn range<'a>(&self, bytes: &'a str) -> &'a str {
-    &bytes[self.range.clone()]
-  }
-}
-
+/// Reusable per-worker scratch buffer for staging and deduplicating a single
+/// workspace's dependency edges before appending survivors to a [`ChunkPlan`].
 #[derive(Debug, Default)]
 struct StagedEdges {
   bytes: String,
   rows: Vec<StagedEdge>,
+  overflowed: bool,
 }
 
 impl StagedEdges {
+  /// Reset staged rows and string storage while retaining allocated capacity.
+  #[inline]
+  fn clear(&mut self) {
+    self.bytes.clear();
+    self.rows.clear();
+    self.overflowed = false;
+  }
+
+  /// Sort staged edges by dependency name and retain only the last-seen range
+  /// for each duplicate name.
   fn finish(&mut self) {
+    if self.rows.len() <= 1 {
+      return;
+    }
     let bytes = &self.bytes;
-    // Sort by name, then newest first: only the last occurrence survives.
     self.rows.sort_unstable_by(|left, right| {
       left
-        .name(bytes)
-        .cmp(right.name(bytes))
+        .name
+        .get(bytes)
+        .cmp(right.name.get(bytes))
         .then_with(|| right.name.start.cmp(&left.name.start))
     });
     self
       .rows
-      .dedup_by(|left, right| left.name(bytes) == right.name(bytes));
+      .dedup_by(|left, right| left.name.get(bytes) == right.name.get(bytes));
   }
 }
 
-struct PendingEntry {
-  index: usize,
-  edges: StagedEdges,
+/// Consolidated planning output for a parallel chunk of workspaces, pooling all
+/// string bytes and edge metadata into three contiguous allocations per chunk.
+#[derive(Default)]
+struct ChunkPlan {
+  bytes: String,
+  edges: Vec<StagedEdge>,
+  entries: Vec<PlannedEntry>,
 }
 
+/// Segment-local entry address and staged edge slice within a [`ChunkPlan`].
+#[derive(Clone, Copy)]
+struct PlannedEntry {
+  segment: SegmentIdx,
+  /// Segment-local entry row index within `segments[segment]`.
+  entry: RowIdx,
+  edges: RowRange,
+}
+
+/// Planned workspace entry paired with its owning [`ChunkPlan`] and final virtual arena base.
+#[derive(Clone, Copy)]
+struct PlannedChunkEntry<'a> {
+  arena_base: ByteOffset,
+  chunk: &'a ChunkPlan,
+  entry: PlannedEntry,
+}
+
+/// Discovered `workspace:` lockfile entry queued for manifest/edge planning.
 struct WorkspaceItem<'l> {
-  segment: usize,
-  index: usize,
+  segment: SegmentIdx,
+  /// Segment-local entry row index within `segments[segment]`.
+  entry: RowIdx,
   path: &'l str,
 }
 
+/// Collect every `workspace:` entry across all lockfile segments in file order.
 fn workspaces<'l>(segments: &[Segment], slabs: &Slabs, text: Text<'l>) -> Vec<WorkspaceItem<'l>> {
-  let mut items = Vec::new();
+  let src_len = text.src.len();
+  let mut items = Vec::with_capacity(64);
   for (segment, seg) in segments.iter().enumerate() {
+    let segment = SegmentIdx::from_usize(segment);
     for (index, rec) in slabs.entries(&seg.tabs).iter().enumerate() {
-      let Some(path) = rec
-        .resolution
-        .opt(text)
-        .and_then(Locator::from_resolution)
+      // Synthetic resolutions in `text.arena` come exclusively from `npmResolutions`
+      // (`@npm:<version>`), never `workspace:` locators.
+      if rec.resolution.len.is_empty() || rec.resolution.start.as_usize() > src_len {
+        continue;
+      }
+      let res = rec.resolution.get(text);
+      if res.len() <= "@workspace:".len() {
+        continue;
+      }
+      let Some(path) = Locator::from_resolution(res)
         .and_then(|locator| locator.reference().strip_prefix("workspace:"))
       else {
         continue;
       };
       items.push(WorkspaceItem {
         segment,
-        index,
+        entry: RowIdx::from_usize(index),
         path,
       });
     }
@@ -605,50 +449,77 @@ fn workspaces<'l>(segments: &[Segment], slabs: &Slabs, text: Text<'l>) -> Vec<Wo
   items
 }
 
-fn plan_workspace<S: WorkspaceEdgeSource + ?Sized>(
+/// Check Yarn Berry's workspace dependency name and range syntax without
+/// decoding UTF-8 codepoints on ASCII inputs.
+#[inline]
+fn is_valid_workspace_edge(name: &str, range: &str) -> bool {
+  let nb = name.as_bytes();
+  let Some((&first, &last)) = nb.first().zip(nb.last()) else {
+    return false;
+  };
+  // Printable non-space ASCII endpoints (`'!'..='~'`) cannot be Unicode
+  // whitespace; only fall back to `str::trim` for control, space, or UTF-8 edges.
+  let ascii_non_space = |b: u8| (b'!'..=b'~').contains(&b);
+  if (!ascii_non_space(first) || !ascii_non_space(last)) && name.trim() != name {
+    return false;
+  }
+  if nb.iter().any(|&b| matches!(b, b':' | b'\n' | b'\r' | 0)) {
+    return false;
+  }
+  !range
+    .as_bytes()
+    .iter()
+    .any(|&b| matches!(b, b'\n' | b'\r' | 0))
+}
+
+/// Validate and merge one workspace's restored edges against its existing
+/// lockfile dependencies, appending surviving edges into `out`.
+fn plan_workspace_into<S: WorkspaceEdgeSource + ?Sized>(
   item: &WorkspaceItem<'_>,
   segments: &[Segment],
   slabs: &Slabs,
   text: Text<'_>,
   source: &S,
-) -> Result<Option<PendingEntry>, WorkspaceEdgesError> {
-  let seg = &segments[item.segment];
+  scratch: &mut StagedEdges,
+  out: &mut ChunkPlan,
+) -> Result<(), WorkspaceEdgesError> {
+  let seg = &segments[item.segment.as_usize()];
   let deps = slabs.deps(&seg.tabs);
-  let rec = &slabs.entries(&seg.tabs)[item.index];
+  let rec = &slabs.entries(&seg.tabs)[item.entry.as_usize()];
   let workspace = WorkspacePath::new(item.path).map_err(|e| WorkspaceEdgesError::Manifest {
     path: PathBuf::from(item.path),
     detail: e.to_string(),
   })?;
-  let mut edges = StagedEdges::default();
-  source.collect_workspace_edges(workspace, &mut WorkspaceEdgeSink { edges: &mut edges })?;
-  edges.finish();
-  for edge in &edges.rows {
-    let name = edge.name(&edges.bytes);
-    let range = edge.range(&edges.bytes);
-    if name.is_empty()
-      || name.contains([':', '\n', '\r', '\0'])
-      || name.trim() != name
-      || range.contains(['\n', '\r', '\0'])
-    {
+
+  scratch.clear();
+  source.collect_workspace_edges(workspace, &mut WorkspaceEdgeSink { edges: scratch })?;
+  if scratch.overflowed {
+    return Err(WorkspaceEdgesError::TooLarge);
+  }
+  scratch.finish();
+
+  for edge in &scratch.rows {
+    let name = edge.name.get(&scratch.bytes);
+    let range = edge.range.get(&scratch.bytes);
+    if !is_valid_workspace_edge(name, range) {
       return Err(WorkspaceEdgesError::Manifest {
         path: source.manifest_path(workspace),
         detail: format!("invalid workspace dependency {name:?}"),
       });
     }
   }
-  if edges.rows.is_empty() {
-    return Ok(None);
+  if scratch.rows.is_empty() {
+    return Ok(());
   }
-  let written = deps
-    .get(rec.deps.0 as usize..rec.deps.1 as usize)
-    .unwrap_or(&[]);
+
+  let written = rec.deps.slice(deps);
   let sorted = written
     .windows(2)
     .all(|pair| pair[0].name.get(text) < pair[1].name.get(text));
-  let mut next = 0;
-  for edge in &mut edges.rows {
-    let name = edge.name(&edges.bytes);
-    edge.before = if sorted {
+  let mut next = 0usize;
+  for edge in &mut scratch.rows {
+    let name = edge.name.get(&scratch.bytes);
+    let before = if sorted {
       while written
         .get(next)
         .is_some_and(|row| row.name.get(text) < name)
@@ -660,7 +531,7 @@ fn plan_workspace<S: WorkspaceEdgeSource + ?Sized>(
       written.len()
     };
     if written
-      .get(edge.before)
+      .get(before)
       .is_some_and(|row| row.name.get(text) == name)
       || (!sorted && written.iter().any(|row| row.name.get(text) == name))
     {
@@ -669,11 +540,138 @@ fn plan_workspace<S: WorkspaceEdgeSource + ?Sized>(
         name: name.to_owned(),
       });
     }
+    edge.before = RowIdx::from_usize(before);
   }
-  Ok(Some(PendingEntry {
-    index: item.index,
-    edges,
-  }))
+
+  let edge_start = out.edges.len();
+  for edge in &scratch.rows {
+    let name_span = BufSpan::try_push_into(&mut out.bytes, edge.name.get(&scratch.bytes))
+      .ok_or(WorkspaceEdgesError::TooLarge)?;
+    let range_span = BufSpan::try_push_into(&mut out.bytes, edge.range.get(&scratch.bytes))
+      .ok_or(WorkspaceEdgesError::TooLarge)?;
+    out.edges.push(StagedEdge {
+      name: name_span,
+      range: range_span,
+      before: edge.before,
+    });
+  }
+  out.entries.push(PlannedEntry {
+    segment: item.segment,
+    entry: item.entry,
+    edges: RowRange::new(edge_start, out.edges.len()),
+  });
+  Ok(())
+}
+
+/// Plan a slice of workspaces sequentially using a single pooled [`StagedEdges`]
+/// scratch buffer and [`ChunkPlan`] output.
+fn plan_chunk<S: WorkspaceEdgeSource + ?Sized>(
+  chunk: &[WorkspaceItem<'_>],
+  segments: &[Segment],
+  slabs: &Slabs,
+  text: Text<'_>,
+  source: &S,
+) -> Result<ChunkPlan, WorkspaceEdgesError> {
+  let mut scratch = StagedEdges::default();
+  let mut out = ChunkPlan {
+    bytes: String::with_capacity(chunk.len().saturating_mul(384)),
+    edges: Vec::with_capacity(chunk.len().saturating_mul(12)),
+    entries: Vec::with_capacity(chunk.len()),
+  };
+  for item in chunk {
+    plan_workspace_into(item, segments, slabs, text, source, &mut scratch, &mut out)?;
+  }
+  Ok(out)
+}
+
+/// Walk `segments` alongside disjoint [`EntryRowWindows`], rebuilding touched
+/// segments' dependency tables and mutating `rec.deps` in place.
+fn hydrate_segments(
+  segments: &mut [Segment],
+  windows: EntryRowWindows<'_>,
+  by_segment: &[Vec<PlannedChunkEntry<'_>>],
+  parallel: bool,
+) {
+  match (segments, by_segment) {
+    ([], _) | (_, []) => {}
+    ([seg], [planned]) => {
+      if !planned.is_empty() {
+        hydrate_one_segment(seg, windows, planned);
+      }
+    }
+    (segs, plans) => {
+      let mid = segs.len() / 2;
+      let (seg_l, seg_r) = segs.split_at_mut(mid);
+      let (plan_l, plan_r) = plans.split_at(mid);
+      let has_l = plan_l.iter().any(|p| !p.is_empty());
+      let has_r = plan_r.iter().any(|p| !p.is_empty());
+      if !has_l && !has_r {
+        return;
+      }
+      let (win_l, win_r) = windows.split_at(&seg_r[0].tabs);
+      match (has_l, has_r) {
+        (true, false) => hydrate_segments(seg_l, win_l, plan_l, parallel),
+        (false, true) => hydrate_segments(seg_r, win_r, plan_r, parallel),
+        (true, true) if parallel => {
+          rayon::join(
+            || hydrate_segments(seg_l, win_l, plan_l, true),
+            || hydrate_segments(seg_r, win_r, plan_r, true),
+          );
+        }
+        (true, true) => {
+          hydrate_segments(seg_l, win_l, plan_l, false);
+          hydrate_segments(seg_r, win_r, plan_r, false);
+        }
+        (false, false) => unreachable!(),
+      }
+    }
+  }
+}
+
+/// Rebuild one segment's dependency table by interleaving written dependencies
+/// with planned workspace edges, updating `rec.deps` in place.
+fn hydrate_one_segment(
+  seg: &mut Segment,
+  windows: EntryRowWindows<'_>,
+  planned: &[PlannedChunkEntry<'_>],
+) {
+  let rebuilt = {
+    let (entries, previous) = windows.rows(&mut seg.tabs);
+    let added: usize = planned
+      .iter()
+      .map(|p| p.entry.edges.slice(&p.chunk.edges).len())
+      .sum();
+    let mut rebuilt = Vec::with_capacity(previous.len() + added);
+    let mut cursor = 0usize;
+
+    for (index, rec) in entries.iter_mut().enumerate() {
+      let written = rec.deps.slice(previous);
+      let start = rebuilt.len();
+      if planned
+        .get(cursor)
+        .is_some_and(|p| p.entry.entry.as_usize() == index)
+      {
+        let item = planned[cursor];
+        cursor += 1;
+        let mut written_at = 0usize;
+        for edge in item.entry.edges.slice(&item.chunk.edges) {
+          let before = edge.before.as_usize();
+          rebuilt.extend_from_slice(&written[written_at..before]);
+          written_at = before;
+          rebuilt.push(NameRange {
+            name: edge.name.to_arena_span(item.arena_base),
+            range: edge.range.to_arena_span(item.arena_base),
+          });
+        }
+        rebuilt.extend_from_slice(&written[written_at..]);
+      } else {
+        rebuilt.extend_from_slice(written);
+      }
+      rec.deps = RowRange::new(start, rebuilt.len());
+    }
+    rebuilt
+  };
+  seg.tabs.replace_deps(rebuilt);
 }
 
 impl Lockfile<'_> {
@@ -741,101 +739,91 @@ impl Lockfile<'_> {
     let slabs = &self.slabs;
     let segments = &self.segs[..self.used];
     let items = workspaces(segments, slabs, text);
-    let pending: Vec<_> = items
-      .par_iter()
-      .map(|item| plan_workspace(item, segments, slabs, text, source))
-      .collect();
-    let mut plans: Vec<Vec<PendingEntry>> = (0..segments.len()).map(|_| Vec::new()).collect();
-    for (item, result) in items.iter().zip(pending) {
-      if let Some(entry) = result? {
-        plans[item.segment].push(entry);
-      }
+    if items.is_empty() {
+      return Ok(self);
     }
-    let extra = plans
+
+    let threads = rayon::current_num_threads();
+    let chunk_plans: Vec<ChunkPlan> = if items.len() <= 1 || threads <= 1 {
+      vec![plan_chunk(&items, segments, slabs, text, source)?]
+    } else {
+      let chunk_size = items.len().div_ceil(threads.saturating_mul(4)).max(1);
+      let results: Vec<Result<ChunkPlan, WorkspaceEdgesError>> = items
+        .par_chunks(chunk_size)
+        .map(|chunk| plan_chunk(chunk, segments, slabs, text, source))
+        .collect();
+      results.into_iter().collect::<Result<Vec<_>, _>>()?
+    };
+
+    let extra = chunk_plans
       .iter()
-      .flatten()
-      .flat_map(|entry| {
-        entry
-          .edges
-          .rows
-          .iter()
-          .map(|edge| (edge, &entry.edges.bytes))
-      })
-      .try_fold(0usize, |total, edge| {
-        total
-          .checked_add(edge.0.name(edge.1).len())?
-          .checked_add(2)?
-          .checked_add(edge.0.range(edge.1).len())
-      })
+      .try_fold(0usize, |acc, chunk| acc.checked_add(chunk.bytes.len()))
       .ok_or(WorkspaceEdgesError::TooLarge)?;
+    if extra == 0 {
+      return Ok(self);
+    }
     let base = self.source().len().saturating_add(1);
     if base.saturating_add(self.arena.len()).saturating_add(extra) > MAX_INPUT_LEN {
       return Err(WorkspaceEdgesError::TooLarge);
     }
+    let seg_count = segments.len();
+    let per_seg = items.len().div_ceil(seg_count.max(1));
     self.arena.reserve(extra);
 
-    for (seg, planned) in self.segs[..self.used].iter_mut().zip(plans) {
-      if planned.is_empty() {
-        continue;
+    let mut by_segment: Vec<Vec<PlannedChunkEntry<'_>>> = (0..seg_count)
+      .map(|_| Vec::with_capacity(per_seg))
+      .collect();
+    for chunk in &chunk_plans {
+      let arena_base = ByteOffset::from_usize(base + self.arena.len());
+      self.arena.push_str(&chunk.bytes);
+      for &entry in &chunk.entries {
+        by_segment[entry.segment.as_usize()].push(PlannedChunkEntry {
+          arena_base,
+          chunk,
+          entry,
+        });
       }
-      let (entries, deps) = self.slabs.workspace_rows(&mut seg.tabs);
-      let previous = std::mem::take(deps);
-      let added = planned
-        .iter()
-        .map(|entry| entry.edges.rows.len())
-        .sum::<usize>();
-      let mut rebuilt = Vec::with_capacity(previous.len() + added);
-      let mut pending = planned.into_iter().peekable();
-      for (index, rec) in entries.iter_mut().enumerate() {
-        let written = previous
-          .get(rec.deps.0 as usize..rec.deps.1 as usize)
-          .unwrap_or(&[]);
-        let start = len32(rebuilt.len());
-        if pending.peek().is_some_and(|entry| entry.index == index) {
-          if let Some(entry) = pending.next() {
-            let mut written_at = 0;
-            for edge in entry.edges.rows {
-              rebuilt.extend_from_slice(&written[written_at..edge.before]);
-              written_at = edge.before;
-              let name_start = base + self.arena.len();
-              self.arena.push_str(edge.name(&entry.edges.bytes));
-              let name_end = base + self.arena.len();
-              self.arena.push_str(": ");
-              let range_start = base + self.arena.len();
-              self.arena.push_str(edge.range(&entry.edges.bytes));
-              rebuilt.push(NameRange {
-                name: Span::new(name_start, name_end),
-                range: Span::new(range_start, base + self.arena.len()),
-              });
-            }
-            rebuilt.extend_from_slice(&written[written_at..]);
-          }
-        } else {
-          rebuilt.extend_from_slice(written);
-        }
-        rec.deps = (start, len32(rebuilt.len()));
-      }
-      *deps = rebuilt;
     }
+
+    let parallel = chunk_plans.len() > 1;
+    let windows = self.slabs.deps_windows();
+    hydrate_segments(&mut self.segs[..self.used], windows, &by_segment, parallel);
     Ok(self)
   }
 
   /// Restore `workspaceEdges` from injected `package.json` text.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`WorkspaceEdgesError`] if reading or parsing a manifest fails,
+  /// if a restored edge conflicts with a written dependency, or if the arena
+  /// span limit is exceeded.
   #[cfg(feature = "workspace-manifests")]
   pub fn with_workspace_manifests<M: WorkspaceManifestSource + ?Sized>(
     self,
     manifests: &M,
   ) -> Result<Self, WorkspaceEdgesError> {
-    self.with_workspace_edges_using(&ManifestEdges(manifests))
+    self.with_workspace_edges_using(&json::ManifestEdges(manifests))
   }
 
   /// Restore `workspaceEdges` from manifests under a project root.
   ///
   /// Workspace paths in untrusted lockfiles can contain `..`; callers must
   /// validate which paths may be read before using this adapter.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`WorkspaceEdgesError`] if opening, reading, or parsing a
+  /// workspace's `package.json` fails, if a conflict occurs, or if the arena
+  /// span limit is exceeded.
   #[cfg(feature = "workspace-manifests")]
   pub fn with_workspace_edges(self, root: impl AsRef<Path>) -> Result<Self, WorkspaceEdgesError> {
-    self.with_workspace_manifests(&FsWorkspaceManifests::new(root.as_ref()))
+    if !self.compact().workspace_edges() {
+      return Ok(self);
+    }
+    let fs = FsWorkspaceManifests::new(root.as_ref());
+    let adapter = fs::FsManifestEdges::new(&fs);
+    self.with_workspace_edges_using(&adapter)
   }
 }
 
@@ -845,631 +833,3 @@ const _: () = {
   #[cfg(feature = "workspace-manifests")]
   assert_send_sync::<FsWorkspaceManifests>();
 };
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-  use crate::lockfile::{Buffers, Source};
-  use crate::options::ParseOptions;
-  use crate::pipeline::Plan;
-  use std::error::Error as _;
-
-  const HEADER: &str = "# This file is generated by running \"yarn install\" inside your project.\n# Manual changes might be lost - proceed with caution!\n\n__metadata:\n  version: 8\n  cacheKey: 10\n  instanceGraph: 1\n  compactLockfile: workspaceEdges\n\n";
-
-  fn source(deps: &str) -> String {
-    format!(
-      "{HEADER}\"app@workspace:packages/app\":\n  resolution: \"app@workspace:packages/app\"\n  dependencies:\n{deps}  peerDependencies:\n    peer: \"workspace:*\"\n"
-    )
-  }
-
-  fn names(lockfile: &Lockfile<'_>) -> Vec<(String, String)> {
-    lockfile
-      .entry(0)
-      .unwrap()
-      .dependencies()
-      .iter()
-      .map(|dep| (dep.ident().as_str().to_owned(), dep.range().to_owned()))
-      .collect()
-  }
-
-  #[test]
-  fn injected_edges_merge_in_name_order_without_copying_the_source() {
-    let src = source("    alpha: \"npm:1\"\n    omega: \"npm:2\"\n");
-    let provider = BTreeMap::from([(
-      "packages/app".to_owned(),
-      vec![
-        ("zeta".to_owned(), "workspace:packages/zeta".to_owned()),
-        ("beta".to_owned(), "workspace:^".to_owned()),
-        ("ignored".to_owned(), "npm:1".to_owned()),
-      ],
-    )]);
-    let lockfile = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_edges_using(&provider)
-      .unwrap();
-    assert_eq!(lockfile.source().as_ptr(), src.as_ptr());
-    assert_eq!(lockfile.remaining(), "");
-    assert_eq!(
-      names(&lockfile),
-      [
-        ("alpha".into(), "npm:1".into()),
-        ("beta".into(), "workspace:^".into()),
-        ("omega".into(), "npm:2".into()),
-        ("zeta".into(), "workspace:packages/zeta".into()),
-      ]
-    );
-    assert_eq!(
-      lockfile
-        .entry(0)
-        .unwrap()
-        .dependencies()
-        .get("beta")
-        .unwrap()
-        .range(),
-      "workspace:^"
-    );
-    assert_eq!(
-      lockfile
-        .entry(0)
-        .unwrap()
-        .peer_dependencies()
-        .get("peer")
-        .unwrap()
-        .range(),
-      "workspace:*"
-    );
-    assert_eq!(lockfile.entry(0).unwrap().dependency_overrides().len(), 0);
-
-    let hash: HashMap<_, _> = provider.into_iter().collect();
-    let again = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_edges_using(&hash)
-      .unwrap();
-    assert_eq!(names(&again), names(&lockfile));
-    let closure = |_: WorkspacePath<'_>| Ok(vec![("beta".into(), "workspace:^".into())]);
-    let from_closure = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_edges_using(&closure)
-      .unwrap();
-    assert_eq!(
-      from_closure
-        .entry(0)
-        .unwrap()
-        .dependencies()
-        .get("beta")
-        .unwrap()
-        .range(),
-      "workspace:^"
-    );
-  }
-
-  struct BorrowedSource<'a>(&'a [(&'a str, &'a str)]);
-
-  impl WorkspaceEdgeSource for BorrowedSource<'_> {
-    fn collect_workspace_edges(
-      &self,
-      _: WorkspacePath<'_>,
-      sink: &mut WorkspaceEdgeSink<'_>,
-    ) -> Result<(), WorkspaceEdgesError> {
-      for &(name, range) in self.0 {
-        sink.push(name, range);
-      }
-      Ok(())
-    }
-  }
-
-  #[test]
-  fn borrowed_maps_and_streaming_source_preserve_last_wins() {
-    let src = source("");
-    let rows = [
-      ("removed", "workspace:^"),
-      ("removed", "npm:1"),
-      ("replaced", "bad\nrange"),
-      ("replaced", "workspace:."),
-      ("kept", "workspace:*"),
-    ];
-    let tree = BTreeMap::from([("packages/app", rows.as_slice())]);
-    let expected = [
-      ("kept".into(), "workspace:*".into()),
-      ("replaced".into(), "workspace:.".into()),
-    ];
-    let hydrated = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_edges_using(&tree)
-      .unwrap();
-    assert_eq!(names(&hydrated), expected);
-
-    let hash: HashMap<_, _> = tree.into_iter().collect();
-    let hydrated = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_edges_using(&hash)
-      .unwrap();
-    assert_eq!(names(&hydrated), expected);
-
-    let hydrated = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_edges_using(&BorrowedSource(&rows))
-      .unwrap();
-    assert_eq!(names(&hydrated), expected);
-  }
-
-  #[test]
-  fn staging_discards_overwritten_invalid_edges_and_filters_removals() {
-    let src = source("");
-    let rows = [
-      ("bad\nname", "workspace:^"),
-      ("bad\nname", "npm:1"),
-      ("kept", "workspace:^"),
-      ("kept", "workspace:~"),
-      ("removed", "workspace:*"),
-      ("removed", "npm:1"),
-      ("after", "workspace:."),
-    ];
-    let provider = BTreeMap::from([("packages/app", rows.as_slice())]);
-    let lockfile = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_edges_using(&provider)
-      .unwrap();
-    assert_eq!(
-      names(&lockfile),
-      [
-        ("after".into(), "workspace:.".into()),
-        ("kept".into(), "workspace:~".into()),
-      ]
-    );
-    assert_eq!(lockfile.entry(0).unwrap().dependencies().len(), 2);
-  }
-
-  #[test]
-  fn conflicts_are_detected_even_when_written_edges_are_unsorted() {
-    let src = source("    zeta: \"npm:1\"\n    alpha: \"npm:2\"\n    zeta: \"npm:3\"\n");
-    let provider = BTreeMap::from([(
-      "packages/app".to_owned(),
-      vec![("alpha".to_owned(), "workspace:^".to_owned())],
-    )]);
-    let error = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_edges_using(&provider)
-      .unwrap_err();
-    assert!(matches!(error, WorkspaceEdgesError::Conflict { ref name, .. } if name == "alpha"));
-    assert_eq!(error.path(), Some(Path::new("packages/app/package.json")));
-    assert!(error.to_string().contains("alpha"));
-
-    let fresh = BTreeMap::from([(
-      "packages/app".to_owned(),
-      vec![
-        ("beta".to_owned(), "workspace:^".to_owned()),
-        ("beta".to_owned(), "workspace:.".to_owned()),
-      ],
-    )]);
-    let hydrated = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_edges_using(&fresh)
-      .unwrap();
-    assert_eq!(
-      names(&hydrated)
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>(),
-      ["zeta", "alpha", "zeta", "beta"]
-    );
-    assert_eq!(
-      hydrated
-        .entry(0)
-        .unwrap()
-        .dependencies()
-        .get("zeta")
-        .unwrap()
-        .range(),
-      "npm:3"
-    );
-    assert_eq!(
-      hydrated
-        .entry(0)
-        .unwrap()
-        .dependencies()
-        .get("beta")
-        .unwrap()
-        .range(),
-      "workspace:."
-    );
-  }
-
-  #[test]
-  fn missing_sources_invalid_edges_and_standard_lockfiles() {
-    let src = source("");
-    let missing: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let error = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_edges_using(&missing)
-      .unwrap_err();
-    assert!(matches!(error, WorkspaceEdgesError::Io { .. }));
-    assert_eq!(
-      error.source().map(ToString::to_string).as_deref(),
-      Some("workspace edges not found")
-    );
-    let invalid = |_: WorkspacePath<'_>| Ok(vec![("bad\nname".into(), "workspace:^".into())]);
-    let error = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_edges_using(&invalid)
-      .unwrap_err();
-    assert!(matches!(error, WorkspaceEdgesError::Manifest { .. }));
-    assert_eq!(WorkspaceEdgesError::TooLarge.path(), None);
-
-    let plain = src.replace("  compactLockfile: workspaceEdges\n", "");
-    let never = |_: WorkspacePath<'_>| -> Result<Vec<(String, String)>, WorkspaceEdgesError> {
-      panic!("source must not be read without workspaceEdges")
-    };
-    let lockfile = ParseOptions::extended()
-      .parse(&plain)
-      .unwrap()
-      .with_workspace_edges_using(&never)
-      .unwrap();
-    assert_eq!(lockfile.entry(0).unwrap().dependencies().len(), 0);
-  }
-
-  #[test]
-  fn segments_are_planned_in_parallel_and_committed_in_file_order() {
-    use std::fmt::Write as _;
-    let mut src = HEADER.to_owned();
-    for i in 0..40 {
-      writeln!(
-        src,
-        "\"app{i}@workspace:packages/app{i}\":\n  resolution: \"app{i}@workspace:packages/app{i}\"\n"
-      ).unwrap();
-    }
-    let options = ParseOptions::extended();
-    let pool = rayon::ThreadPoolBuilder::new()
-      .num_threads(4)
-      .build()
-      .unwrap();
-    let lockfile = pool.install(|| {
-      let parsed = Lockfile::parse(
-        Source::Borrowed(&src),
-        &mut Buffers::new(),
-        Plan::Target(200),
-        options,
-      )
-      .unwrap();
-      assert!(parsed.__segments() > 1);
-      let provider = |workspace: WorkspacePath<'_>| {
-        Ok(vec![(
-          "local".into(),
-          format!("workspace:{}", workspace.as_str()),
-        )])
-      };
-      parsed.with_workspace_edges_using(&provider).unwrap()
-    });
-    assert_eq!(lockfile.len(), 40);
-    for i in 0..40 {
-      let expected = format!("workspace:packages/app{i}");
-      assert_eq!(
-        lockfile
-          .entry(i)
-          .unwrap()
-          .dependencies()
-          .get("local")
-          .unwrap()
-          .range(),
-        expected
-      );
-    }
-    assert_eq!(lockfile.source(), src);
-  }
-
-  #[test]
-  fn one_segment_distributes_independent_workspaces() {
-    use std::fmt::Write as _;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Borrowed<'a, F>(&'a F);
-    impl<F> WorkspaceEdgeSource for Borrowed<'_, F>
-    where
-      F: for<'a> Fn(WorkspacePath<'a>, &mut WorkspaceEdgeSink<'_>) -> Result<(), WorkspaceEdgesError>
-        + Sync,
-    {
-      fn collect_workspace_edges(
-        &self,
-        path: WorkspacePath<'_>,
-        sink: &mut WorkspaceEdgeSink<'_>,
-      ) -> Result<(), WorkspaceEdgesError> {
-        (self.0)(path, sink)
-      }
-    }
-
-    let mut src = HEADER.to_owned();
-    for i in 0..128 {
-      writeln!(
-        src,
-        "\"app{i}@workspace:packages/app{i}\":\n  resolution: \"app{i}@workspace:packages/app{i}\"\n"
-      )
-      .unwrap();
-    }
-    let active = AtomicUsize::new(0);
-    let peak = AtomicUsize::new(0);
-    let source = |workspace: WorkspacePath<'_>,
-                  sink: &mut WorkspaceEdgeSink<'_>|
-     -> Result<(), WorkspaceEdgesError> {
-      let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-      peak.fetch_max(now, Ordering::SeqCst);
-      std::thread::sleep(std::time::Duration::from_millis(2));
-      sink.push("local", workspace.as_str());
-      sink.push("local", "workspace:^");
-      active.fetch_sub(1, Ordering::SeqCst);
-      Ok(())
-    };
-    let pool = rayon::ThreadPoolBuilder::new()
-      .num_threads(4)
-      .build()
-      .unwrap();
-    let lockfile = pool.install(|| {
-      let parsed = Lockfile::parse(
-        Source::Borrowed(&src),
-        &mut Buffers::new(),
-        Plan::Target(usize::MAX),
-        ParseOptions::extended(),
-      )
-      .unwrap();
-      assert_eq!(parsed.__segments(), 1);
-      parsed
-        .with_workspace_edges_using(&Borrowed(&source))
-        .unwrap()
-    });
-    assert!(peak.load(Ordering::SeqCst) > 1);
-    for entry in lockfile.entries() {
-      assert_eq!(
-        entry.dependencies().get("local").unwrap().range(),
-        "workspace:^"
-      );
-    }
-  }
-
-  #[cfg(feature = "workspace-manifests")]
-  #[test]
-  fn manifest_field_precedence_and_all_in_memory_adapters() {
-    let src = source("");
-    let manifest = r#"{
-      "dependencies": {"shared": "workspace:^", "kept": "workspace:*", "removed": "workspace:*"},
-      "optionalDependencies": {"shared": "workspace:~", "removed": "npm:2"},
-      "devDependencies": {"shared": "workspace:.", "dev": "workspace:packages/dev"},
-      "peerDependencies": {"peerOnly": "workspace:*"}
-    }"#;
-    let expected = [
-      ("dev".into(), "workspace:packages/dev".into()),
-      ("kept".into(), "workspace:*".into()),
-      ("shared".into(), "workspace:.".into()),
-    ];
-    let map = BTreeMap::from([("packages/app".to_owned(), manifest.to_owned())]);
-    let hydrated = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_manifests(&map)
-      .unwrap();
-    assert_eq!(names(&hydrated), expected);
-    assert!(
-      hydrated
-        .entry(0)
-        .unwrap()
-        .dependencies()
-        .get("removed")
-        .is_none()
-    );
-    assert!(
-      hydrated
-        .entry(0)
-        .unwrap()
-        .dependencies()
-        .get("peerOnly")
-        .is_none()
-    );
-
-    let hash: HashMap<_, _> = map.into_iter().collect();
-    let hydrated = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_manifests(&hash)
-      .unwrap();
-    assert_eq!(names(&hydrated), expected);
-    let borrowed = BTreeMap::from([("packages/app", manifest)]);
-    let hydrated = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_manifests(&borrowed)
-      .unwrap();
-    assert_eq!(names(&hydrated), expected);
-    let callback = |_: WorkspacePath<'_>| Ok(manifest.to_owned());
-    let hydrated = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_manifests(&callback)
-      .unwrap();
-    assert_eq!(names(&hydrated), expected);
-    let trait_object: &dyn WorkspaceManifestSource = &borrowed;
-    let hydrated = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_manifests(trait_object)
-      .unwrap();
-    assert_eq!(names(&hydrated), expected);
-  }
-
-  #[cfg(feature = "workspace-manifests")]
-  #[test]
-  fn manifest_strings_borrow_when_possible_and_decode_escapes() {
-    let src = source("");
-    let manifest = r#"{
-      "devDependencies": {"shared": "workspace:.", "new": "workspace:\u005e"},
-      "dependencies": {"shared": "workspace:^", "renamed": "workspace:*"},
-      "dependencies": {"shared": "workspace:~", "escaped\u004eame": "workspace:."},
-      "optionalDependencies": {"shared": "npm:1", "renamed": "workspace:~"},
-      "ignored": {"nested": ["any", {"value": true}]}
-    }"#;
-    let provider = BTreeMap::from([("packages/app", manifest)]);
-    let hydrated = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_manifests(&provider)
-      .unwrap();
-    assert_eq!(
-      names(&hydrated),
-      [
-        ("escapedName".into(), "workspace:.".into()),
-        ("new".into(), "workspace:^".into()),
-        ("renamed".into(), "workspace:~".into()),
-        ("shared".into(), "workspace:.".into()),
-      ]
-    );
-  }
-
-  #[cfg(feature = "workspace-manifests")]
-  #[test]
-  fn overwritten_invalid_manifest_values_match_json_object_semantics() {
-    let src = source("");
-    let provider = BTreeMap::from([(
-      "packages/app",
-      r#"{"dependencies":null,"dependencies":{"kept":false,"kept":"workspace:^"}}"#,
-    )]);
-    let hydrated = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_manifests(&provider)
-      .unwrap();
-    assert_eq!(names(&hydrated), [("kept".into(), "workspace:^".into())]);
-
-    let invalid = BTreeMap::from([(
-      "packages/app",
-      r#"{"dependencies":{"kept":"workspace:^","kept":false}}"#,
-    )]);
-    let error = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_manifests(&invalid)
-      .unwrap_err();
-    assert!(matches!(error, WorkspaceEdgesError::Manifest { .. }));
-    assert!(
-      error
-        .to_string()
-        .contains("dependencies.kept must be a string")
-    );
-  }
-
-  #[cfg(feature = "workspace-manifests")]
-  #[test]
-  fn malformed_manifests_and_io_errors_report_the_manifest_path() {
-    let src = source("");
-    for json in [
-      "null",
-      "{",
-      r#"{"dependencies":[]}"#,
-      r#"{"optionalDependencies":{"bad":42}}"#,
-      r#"{"devDependencies":null}"#,
-    ] {
-      let map = BTreeMap::from([("packages/app", json)]);
-      let error = ParseOptions::extended()
-        .parse(&src)
-        .unwrap()
-        .with_workspace_manifests(&map)
-        .unwrap_err();
-      assert!(
-        matches!(error, WorkspaceEdgesError::Manifest { .. }),
-        "{json}"
-      );
-      assert_eq!(error.path(), Some(Path::new("packages/app/package.json")));
-    }
-    let missing: BTreeMap<&str, &str> = BTreeMap::new();
-    let error = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_manifests(&missing)
-      .unwrap_err();
-    assert!(matches!(error, WorkspaceEdgesError::Io { .. }));
-    assert_eq!(error.path(), Some(Path::new("packages/app/package.json")));
-  }
-
-  #[cfg(feature = "workspace-manifests")]
-  struct TempDir(PathBuf);
-
-  #[cfg(feature = "workspace-manifests")]
-  impl TempDir {
-    fn new() -> Self {
-      use std::sync::atomic::{AtomicU64, Ordering};
-      static NEXT: AtomicU64 = AtomicU64::new(0);
-      loop {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("berry-workspace-{}-{id}", std::process::id()));
-        match std::fs::create_dir(&dir) {
-          Ok(()) => return Self(dir),
-          Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-          Err(e) => panic!("could not create isolated test directory: {e}"),
-        }
-      }
-    }
-  }
-
-  #[cfg(feature = "workspace-manifests")]
-  impl Drop for TempDir {
-    fn drop(&mut self) {
-      std::fs::remove_dir_all(&self.0).expect("remove isolated test directory");
-    }
-  }
-
-  #[cfg(feature = "workspace-manifests")]
-  #[test]
-  fn filesystem_adapter_reads_only_an_isolated_test_directory() {
-    let temp = TempDir::new();
-    let workspace = temp.0.join("packages/app");
-    std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(
-      workspace.join("package.json"),
-      r#"{"dependencies":{"local":"workspace:packages/local"}}"#,
-    )
-    .unwrap();
-    let adapter = FsWorkspaceManifests::new(temp.0.clone());
-    assert_eq!(adapter.root(), temp.0);
-    let src = source("");
-    let lockfile = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_manifests(&adapter)
-      .unwrap();
-    assert_eq!(
-      names(&lockfile),
-      [("local".into(), "workspace:packages/local".into())]
-    );
-    let lockfile = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_edges(&temp.0)
-      .unwrap();
-    assert_eq!(
-      names(&lockfile),
-      [("local".into(), "workspace:packages/local".into())]
-    );
-
-    std::fs::remove_file(workspace.join("package.json")).unwrap();
-    let error = ParseOptions::extended()
-      .parse(&src)
-      .unwrap()
-      .with_workspace_manifests(&adapter)
-      .unwrap_err();
-    assert!(matches!(error, WorkspaceEdgesError::Io { .. }));
-    assert_eq!(error.path(), Some(workspace.join("package.json").as_path()));
-    assert_eq!(
-      adapter
-        .read_manifest(WorkspacePath::new("../outside").unwrap())
-        .unwrap_err()
-        .kind(),
-      io::ErrorKind::InvalidInput
-    );
-  }
-}

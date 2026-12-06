@@ -9,9 +9,8 @@
 use crate::error::{Error, ErrorKind};
 use crate::lockfile::{Buffers, Lockfile, Source};
 use crate::options::ParseOptions;
-use crate::pipeline::{Plan, auto_chunks};
-use crate::scan::MAX_INPUT_LEN;
-use crate::utf8;
+use crate::pipeline::auto_chunks;
+use crate::record::MAX_INPUT_LEN;
 use memmap2::{Advice, Mmap};
 use rayon::prelude::*;
 use std::fmt;
@@ -25,10 +24,22 @@ pub struct MappedText {
 }
 
 impl MappedText {
+  /// Wrap an `Mmap` whose bytes have all been validated as UTF-8.
+  ///
+  /// # Safety
+  ///
+  /// Every byte of `map` must be valid UTF-8, and the underlying file must not
+  /// be modified while `Self` is alive.
+  #[inline]
+  const unsafe fn from_utf8_unchecked(map: Mmap) -> Self {
+    Self { map }
+  }
+
+  /// Borrow the mapped lockfile bytes as `&str`.
   #[inline]
   pub fn as_str(&self) -> &str {
-    // SAFETY: `map_file` validated the mapping as UTF-8, and the caller
-    // promises that nothing writes the file while it is mapped.
+    // SAFETY: `from_utf8_unchecked` requires that `map` was validated as UTF-8,
+    // and `parse_file` documents that callers must not mutate the file while mapped.
     unsafe { std::str::from_utf8_unchecked(&self.map) }
   }
 }
@@ -79,6 +90,7 @@ impl FileError {
     }
   }
 
+  /// Construct an I/O [`FileError`] for `path`.
   #[cold]
   #[inline(never)]
   fn io(path: &Path, source: io::Error) -> Self {
@@ -141,10 +153,9 @@ pub fn parse_file_with(
   }
   if meta.is_file()
     && len > 0
-    && let Some(mapped) = map_file(&file, path)?
+    && let Some(lockfile) = map_and_parse(&file, path, buffers, options)?
   {
-    return Lockfile::parse_source(Source::Mapped(mapped), buffers, Plan::Auto, options)
-      .map_err(|(e, text)| FileError::parse(path, e, text.as_str()));
+    return Ok(lockfile);
   }
   read_file(
     &mut file,
@@ -155,8 +166,13 @@ pub fn parse_file_with(
   )
 }
 
-/// Map `file` and validate it. `Ok(None)`: mapping failed, use `read`.
-fn map_file(file: &File, path: &Path) -> Result<Option<MappedText>, FileError> {
+/// Map `file` and run fused UTF-8 validation + parsing. `Ok(None)`: mapping failed, use `read`.
+fn map_and_parse(
+  file: &File,
+  path: &Path,
+  buffers: &mut Buffers,
+  options: ParseOptions,
+) -> Result<Option<Lockfile<'static>>, FileError> {
   // SAFETY: the mapping is read-only. Another process truncating or
   // rewriting the file would change it under us; `parse_file` documents that
   // the caller must not let that happen while the `Lockfile` is alive.
@@ -167,18 +183,26 @@ fn map_file(file: &File, path: &Path) -> Result<Option<MappedText>, FileError> {
     return Err(too_large(path));
   }
   prefetch(&map);
-  match utf8::validate(&map) {
-    Ok(_) => Ok(Some(MappedText { map })),
-    Err(e) => Err(invalid_utf8(path, e, &map)),
-  }
+  Lockfile::parse_raw(map, buffers, options, |validated| {
+    // SAFETY: `Lockfile::parse_raw` validated every byte of `validated` as UTF-8.
+    Source::Mapped(unsafe { MappedText::from_utf8_unchecked(validated) })
+  })
+  .map(Some)
+  .map_err(|(e, map)| bytes_parse_error(path, e, &map))
 }
 
+/// Format `e` against the valid UTF-8 prefix (or full UTF-8 text) of `bytes`.
 #[cold]
-fn invalid_utf8(path: &Path, e: Error, bytes: &[u8]) -> FileError {
-  let valid = bytes
-    .get(..e.offset())
-    .and_then(|b| std::str::from_utf8(b).ok());
-  FileError::parse(path, e, valid.unwrap_or(""))
+fn bytes_parse_error(path: &Path, e: Error, bytes: &[u8]) -> FileError {
+  let text = if e.kind() == ErrorKind::InvalidUtf8 {
+    bytes
+      .get(..e.offset())
+      .and_then(|b| std::str::from_utf8(b).ok())
+      .unwrap_or("")
+  } else {
+    std::str::from_utf8(bytes).unwrap_or("")
+  };
+  FileError::parse(path, e, text)
 }
 
 /// Fill the page tables of an uncached mapping, one range per parse chunk in
@@ -247,7 +271,7 @@ pub fn looks_cached(_map: &[u8]) -> bool {
   false
 }
 
-/// The `read(2)` path: into the recycled buffer, then validate and parse.
+/// The `read(2)` path: read into the recycled buffer, then run fused UTF-8 validation and parse.
 fn read_file(
   file: &mut File,
   path: &Path,
@@ -258,34 +282,29 @@ fn read_file(
   let mut text = std::mem::take(&mut buffers.text);
   text.clear();
   let _ = text.try_reserve_exact(size_hint.saturating_add(1));
-  if let Err(e) = read_text(file, path, &mut text) {
+  if let Err(e) = file.read_to_end(&mut text) {
     text.clear();
     buffers.text = text;
-    return Err(e);
+    return Err(FileError::io(path, e));
   }
-  // SAFETY: `read_text` validated every byte of `text` as UTF-8.
-  let text = unsafe { String::from_utf8_unchecked(text) };
-  Lockfile::parse_source(Source::Owned(text), buffers, Plan::Auto, options).map_err(|(e, text)| {
-    let err = FileError::parse(path, e, text.as_str());
-    if let Source::Owned(text) = text {
-      buffers.text = text.into_bytes();
-      buffers.text.clear();
-    }
+  if text.len() > MAX_INPUT_LEN {
+    text.clear();
+    buffers.text = text;
+    return Err(too_large(path));
+  }
+  Lockfile::parse_raw(text, buffers, options, |validated| {
+    // SAFETY: `Lockfile::parse_raw` validated every byte of `validated` as UTF-8.
+    Source::Owned(unsafe { String::from_utf8_unchecked(validated) })
+  })
+  .map_err(|(e, mut raw)| {
+    let err = bytes_parse_error(path, e, &raw);
+    raw.clear();
+    buffers.text = raw;
     err
   })
 }
 
-fn read_text(file: &mut File, path: &Path, text: &mut Vec<u8>) -> Result<(), FileError> {
-  file.read_to_end(text).map_err(|e| FileError::io(path, e))?;
-  if text.len() > MAX_INPUT_LEN {
-    return Err(too_large(path));
-  }
-  match utf8::validate(text) {
-    Ok(_) => Ok(()),
-    Err(e) => Err(invalid_utf8(path, e, text)),
-  }
-}
-
+/// Construct an [`ErrorKind::InputTooLarge`] [`FileError`] for `path`.
 #[cold]
 #[inline(never)]
 fn too_large(path: &Path) -> FileError {
@@ -302,18 +321,42 @@ fn too_large(path: &Path) -> FileError {
 mod tests {
   use super::*;
   use std::io::Write;
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  struct TempFile(PathBuf);
+
+  impl TempFile {
+    fn create() -> (Self, File) {
+      static NEXT: AtomicU64 = AtomicU64::new(0);
+      loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+          std::env::temp_dir().join(format!("berry-cached-{}-{id}.txt", std::process::id()));
+        match File::create_new(&path) {
+          Ok(file) => return (Self(path), file),
+          Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+          Err(e) => panic!("could not create isolated test file: {e}"),
+        }
+      }
+    }
+  }
+
+  impl Drop for TempFile {
+    fn drop(&mut self) {
+      drop(std::fs::remove_file(&self.0));
+    }
+  }
 
   #[test]
   fn a_file_just_written_and_read_looks_cached() {
-    let path = std::env::temp_dir().join(format!("berry-cached-{}.txt", std::process::id()));
-    let mut f = File::create(&path).unwrap();
+    let (temp, mut f) = TempFile::create();
     let line = "x".repeat(99) + "\n";
     for _ in 0..10_000 {
       f.write_all(line.as_bytes()).unwrap();
     }
     drop(f);
-    let text = std::fs::read(&path).unwrap();
-    let file = File::open(&path).unwrap();
+    let text = std::fs::read(&temp.0).unwrap();
+    let file = File::open(&temp.0).unwrap();
     // SAFETY: test file, written above and not modified while mapped.
     let map = unsafe { Mmap::map(&file) }.unwrap();
     assert_eq!(&map[..], &text[..]);
@@ -321,7 +364,7 @@ mod tests {
       assert!(looks_cached(&map));
     }
     drop(map);
-    std::fs::remove_file(&path).unwrap();
+    drop(temp);
     // Any slice: no crash, no access (heap memory, empty, one byte).
     let _ = looks_cached(&text);
     assert_eq!(looks_cached(&[]), cfg!(target_os = "linux"));

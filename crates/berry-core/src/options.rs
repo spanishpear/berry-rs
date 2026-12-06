@@ -4,7 +4,7 @@ use crate::error::{Error, ErrorKind};
 use crate::file::FileError;
 use crate::lockfile::{Buffers, Lockfile, Metadata, Source};
 use crate::pipeline::Plan;
-use crate::{file, scan, utf8};
+use crate::{file, scan};
 use std::fmt;
 use std::num::NonZeroU8;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
@@ -297,38 +297,70 @@ impl ParseOptions {
   }
 
   /// Parse borrowed UTF-8 lockfile text under these options.
+  ///
+  /// # Errors
+  ///
+  /// Returns an [`Error`] if the header, `__metadata`, entry grammar, or
+  /// compact resolution derivation fails, or if the input exceeds 4 GiB.
   pub fn parse<'a>(&self, src: &'a str) -> Result<Lockfile<'a>, Error> {
     self.parse_with(src, &mut Buffers::new())
   }
 
   /// Parse borrowed UTF-8 text with reusable storage.
+  ///
+  /// # Errors
+  ///
+  /// Returns an [`Error`] under the same conditions as [`Self::parse`], keeping
+  /// reusable storage inside `buffers`.
   pub fn parse_with<'a>(&self, src: &'a str, buffers: &mut Buffers) -> Result<Lockfile<'a>, Error> {
     Lockfile::parse(Source::Borrowed(src), buffers, Plan::Auto, *self)
   }
 
   /// Validate bytes as UTF-8 and parse them under these options.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ErrorKind::InvalidUtf8`] at the end of the longest valid UTF-8
+  /// prefix if `src` is not valid UTF-8, or any parse [`Error`] from [`Self::parse`].
   pub fn parse_bytes<'a>(&self, src: &'a [u8]) -> Result<Lockfile<'a>, Error> {
     self.parse_bytes_with(src, &mut Buffers::new())
   }
 
   /// Validate bytes as UTF-8 and parse them with reusable storage.
+  ///
+  /// # Errors
+  ///
+  /// Returns an [`Error`] under the same conditions as [`Self::parse_bytes`],
+  /// keeping reusable storage inside `buffers`.
   pub fn parse_bytes_with<'a>(
     &self,
     src: &'a [u8],
     buffers: &mut Buffers,
   ) -> Result<Lockfile<'a>, Error> {
-    if src.len() > scan::MAX_INPUT_LEN {
-      return Err(Error::new(ErrorKind::InputTooLarge, 0));
-    }
-    self.parse_with(utf8::validate(src)?, buffers)
+    Lockfile::parse_raw(src, buffers, *self, |bytes| {
+      // SAFETY: `Lockfile::parse_raw` only invokes this constructor after
+      // validating every byte of `bytes` as UTF-8, and `&[u8]` implements `StableBytes`.
+      Source::Borrowed(unsafe { std::str::from_utf8_unchecked(bytes) })
+    })
+    .map_err(|(e, _)| e)
   }
 
   /// Read or map a file and parse it under these options.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FileError::Io`] on filesystem failure or [`FileError::Parse`]
+  /// on UTF-8 or lockfile validation errors.
   pub fn parse_file(&self, path: impl AsRef<Path>) -> Result<Lockfile<'static>, FileError> {
     self.parse_file_with(path, &mut Buffers::new())
   }
 
   /// Read or map a file and parse it with reusable storage.
+  ///
+  /// # Errors
+  ///
+  /// Returns a [`FileError`] under the same conditions as [`Self::parse_file`],
+  /// keeping reusable storage inside `buffers`.
   pub fn parse_file_with(
     &self,
     path: impl AsRef<Path>,
@@ -371,9 +403,10 @@ impl ParseOptions {
   /// assert_eq!(metadata.body_offset(), prefix.len());
   /// ```
   pub fn parse_preamble<'a>(&self, prefix: &'a str) -> Result<PreambleMetadata<'a>, Error> {
-    let pre = scan::preamble(prefix, *self, true)?;
-    if !prefix[..pre.body].ends_with("\n\n") || prefix[pre.body..].starts_with([' ', '\t']) {
-      return Err(Error::new(ErrorKind::InvalidMetadata, pre.body));
+    let pre = scan::preamble(prefix.as_bytes(), *self, true)?;
+    let body = pre.body.as_usize();
+    if !prefix[..body].ends_with("\n\n") || prefix[body..].starts_with([' ', '\t']) {
+      return Err(Error::new(ErrorKind::InvalidMetadata, body));
     }
     Ok(PreambleMetadata {
       metadata: Metadata {
@@ -382,7 +415,7 @@ impl ParseOptions {
       },
       instance_graph: pre.instance_graph,
       compact: pre.compact,
-      body_offset: pre.body,
+      body_offset: body,
     })
   }
 }
