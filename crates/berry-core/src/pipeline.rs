@@ -10,7 +10,7 @@
 
 use crate::error::{Error, ErrorKind};
 use crate::options::ParseOptions;
-use crate::record::{ByteOffset, EntryIdx, MAX_INPUT_LEN};
+use crate::record::{ArenaLen, ByteOffset, EntryIdx, MAX_INPUT_LEN};
 use crate::scan::{self, Outcome, Preamble, scan_range};
 use crate::table::{self, SegTabs, Slabs, Wins};
 
@@ -18,8 +18,8 @@ use crate::table::{self, SegTabs, Slabs, Wins};
 #[derive(Debug)]
 pub struct Segment {
   pub tabs: SegTabs,
-  /// Synthetic text generated for this segment by optional derivation.
-  pub(crate) arena: String,
+  /// Exact synthetic resolution byte count measured for this segment.
+  pub(crate) derived: ArenaLen,
   /// Index of the segment's first entry in the lockfile.
   pub base: EntryIdx,
   /// The entries starting in `[start, stop)` belong here.
@@ -39,7 +39,7 @@ impl Default for Segment {
   fn default() -> Self {
     Self {
       tabs: SegTabs::default(),
-      arena: String::new(),
+      derived: ArenaLen::ZERO,
       base: EntryIdx::ZERO,
       start: ByteOffset::ZERO,
       stop: ByteOffset::ZERO,
@@ -228,7 +228,7 @@ fn stitch(
     if seg.start != cursor {
       if seg.stop <= cursor {
         seg.tabs.clear();
-        seg.arena.clear();
+        seg.derived = ArenaLen::ZERO;
         continue;
       }
       repair(src, slabs, seg, cursor, graph);
@@ -248,7 +248,7 @@ fn stitch(
 #[inline(never)]
 fn repair(src: &str, slabs: &mut Slabs, seg: &mut Segment, cursor: ByteOffset, graph: bool) {
   seg.start = cursor;
-  seg.arena.clear();
+  seg.derived = ArenaLen::ZERO;
   let wins = slabs.wins_for(&seg.tabs);
   scan_chunk(src, seg, wins, graph);
 }

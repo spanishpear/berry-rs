@@ -216,6 +216,17 @@ fn compact_parse_allocations(pools: &mut Vec<rayon::ThreadPool>) {
       .unwrap();
     pool.broadcast(|_| {});
     pool.install(|| {
+      // Fresh parallel compact parse: segment list + 12 graph slabs + 1 shared
+      // resolution arena, with zero per-segment String growth or reallocations.
+      let ((fresh_allocs, fresh_reallocs), fresh) = count(|| options.parse(&large).unwrap());
+      assert_eq!(
+        (fresh_allocs, fresh_reallocs),
+        (14, 0),
+        "fresh compact parse on {threads} threads"
+      );
+      assert_eq!(fresh.__spills(), 0);
+      drop(fresh);
+
       let mut buffers = Buffers::new();
       buffers = options
         .parse_with(&large, &mut buffers)

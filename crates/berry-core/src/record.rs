@@ -42,15 +42,6 @@ impl ByteOffset {
     self.0 as usize
   }
 
-  /// Shift this offset forward by `delta` bytes (`delta <= MAX_INPUT_LEN`).
-  #[inline]
-  #[must_use]
-  #[allow(clippy::cast_possible_truncation)]
-  pub const fn shift_by(self, delta: usize) -> Self {
-    debug_assert!(delta <= MAX_INPUT_LEN);
-    Self(self.0 + delta as u32)
-  }
-
   /// Non-negative byte distance `self - earlier`, saturating at zero.
   #[inline]
   #[must_use]
@@ -85,6 +76,44 @@ impl ByteLen {
   }
 
   /// Whether this byte length is zero.
+  #[inline]
+  #[must_use]
+  pub const fn is_empty(self) -> bool {
+    self.0 == 0
+  }
+}
+
+/// Saturating byte count reserved in the synthetic resolution arena for one segment.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaLen(usize);
+
+impl ArenaLen {
+  /// Zero synthetic bytes.
+  pub const ZERO: Self = Self(0);
+
+  /// Add two synthetic byte counts, saturating on `usize` overflow.
+  #[inline]
+  #[must_use]
+  pub const fn saturating_add(self, rhs: Self) -> Self {
+    Self(self.0.saturating_add(rhs.0))
+  }
+
+  /// Add `bytes` to this synthetic count, saturating on `usize` overflow.
+  #[inline]
+  #[must_use]
+  pub const fn saturating_add_bytes(self, bytes: usize) -> Self {
+    Self(self.0.saturating_add(bytes))
+  }
+
+  /// Byte count as `usize`.
+  #[inline]
+  #[must_use]
+  pub const fn as_usize(self) -> usize {
+    self.0
+  }
+
+  /// Whether this count is zero bytes.
   #[inline]
   #[must_use]
   pub const fn is_empty(self) -> bool {
@@ -140,6 +169,13 @@ impl Span {
     len: ByteLen::ZERO,
   };
 
+  /// Transient marker set during compact measurement on entries awaiting
+  /// `npmResolutions` arena materialization (`start > MAX_INPUT_LEN`, `!= NONE`).
+  pub(crate) const PENDING_NPM: Self = Self {
+    start: ByteOffset::NONE_SENTINEL,
+    len: ByteLen::from_usize(1),
+  };
+
   /// Construct a span covering `start..end` (`start <= end <= MAX_INPUT_LEN`).
   #[inline]
   #[must_use]
@@ -163,13 +199,6 @@ impl Span {
   #[must_use]
   pub fn get_src(self, src: &str) -> &str {
     &src[self.start.as_usize()..self.end_usize()]
-  }
-
-  /// Read an optional span guaranteed to lie within `src`.
-  #[inline]
-  #[must_use]
-  pub fn opt_src(self, src: &str) -> Option<&str> {
-    (self != Self::NONE).then(|| self.get_src(src))
   }
 
   /// Read a span from either original or synthetic text.

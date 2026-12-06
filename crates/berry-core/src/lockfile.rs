@@ -4,7 +4,7 @@
 use crate::error::Error;
 use crate::options::{CompactFeatures, InstanceGraphVersion, ParseOptions};
 use crate::pipeline::{self, Segment};
-use crate::record::{ByteOffset, EntryRec, Text};
+use crate::record::{ArenaLen, ByteOffset, EntryRec, Text};
 use crate::scan::Preamble;
 use crate::table::{SegTabs, Slabs};
 use crate::view::EntryView;
@@ -67,7 +67,7 @@ impl Buffers {
   pub(crate) fn clear(&mut self) {
     for s in &mut self.segs {
       s.tabs.clear();
-      s.arena.clear();
+      s.derived = ArenaLen::ZERO;
     }
     self.text.clear();
     self.arena.clear();

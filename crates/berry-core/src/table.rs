@@ -372,17 +372,32 @@ tables! {
 }
 
 impl Slabs {
-  /// Split entry mutation from descriptor reads without allocating or spilling.
-  pub fn resolution_windows(&mut self) -> ResolutionWindows<'_> {
-    ResolutionWindows {
+  /// Split mutable entry windows alongside shared descriptor windows for
+  /// parallel resolution updates without allocating or spilling.
+  pub fn descs_windows(&mut self) -> EntryRowWindows<'_> {
+    EntryRowWindows {
       epoch: self.epoch,
       base: 0,
       entries: &mut self.entries.0,
-      descs: &self.descs,
+      rows: &self.descs,
+      split_tabs: |tabs| (&mut tabs.entries, &tabs.descs),
     }
   }
 
+  /// Borrow one segment's mutable initialized entries alongside its shared descriptors.
+  pub fn entries_and_descs_mut<'w>(
+    &'w mut self,
+    tabs: &'w mut SegTabs,
+  ) -> (&'w mut [EntryRec], &'w [NameRange]) {
+    let entries = self
+      .entries
+      .get_mut(self.epoch, tabs.epoch, &mut tabs.entries);
+    let descs = self.descs.get(self.epoch, tabs.epoch, &tabs.descs);
+    (entries, descs)
+  }
+
   /// Mutate a segment's initialized entry rows in place.
+  #[cfg(test)]
   pub fn entries_mut<'w>(&'w mut self, tabs: &'w mut SegTabs) -> &'w mut [EntryRec] {
     self
       .entries
@@ -390,18 +405,20 @@ impl Slabs {
   }
 }
 
-/// Disjoint entry storage and shared descriptor storage for resolution updates.
+/// Disjoint mutable entry storage paired with a shared [`NameRange`] slab for
+/// parallel per-segment updates.
 ///
 /// The slab epoch and absolute base are retained through every split, so
 /// even a foreign or incomplete window cannot expose uninitialized rows.
-pub struct ResolutionWindows<'w> {
+pub struct EntryRowWindows<'w> {
   epoch: SlabEpoch,
   base: usize,
   entries: &'w mut [MaybeUninit<EntryRec>],
-  descs: &'w Slab<NameRange>,
+  rows: &'w Slab<NameRange>,
+  split_tabs: fn(&mut SegTabs) -> (&mut Win<EntryRec>, &Win<NameRange>),
 }
 
-impl<'w> ResolutionWindows<'w> {
+impl<'w> EntryRowWindows<'w> {
   /// Split before one segment's entry window for parallel mutation.
   pub fn split_at(self, at: &SegTabs) -> (Self, Self) {
     let offset = at
@@ -415,24 +432,26 @@ impl<'w> ResolutionWindows<'w> {
         epoch: self.epoch,
         base: self.base,
         entries: left,
-        descs: self.descs,
+        rows: self.rows,
+        split_tabs: self.split_tabs,
       },
       Self {
         epoch: self.epoch,
         base: self.base + offset,
         entries: right,
-        descs: self.descs,
+        rows: self.rows,
+        split_tabs: self.split_tabs,
       },
     )
   }
 
-  /// Borrow one segment's initialized entries and descriptors.
+  /// Borrow one segment's initialized mutable entries and paired [`NameRange`] rows.
   pub fn rows(self, tabs: &'w mut SegTabs) -> (&'w mut [EntryRec], &'w [NameRange]) {
-    let entries = tabs
-      .entries
-      .get_mut(self.epoch, tabs.epoch, self.base, self.entries);
-    let descs = self.descs.get(self.epoch, tabs.epoch, &tabs.descs);
-    (entries, descs)
+    let tabs_epoch = tabs.epoch;
+    let (entries_win, rows_win) = (self.split_tabs)(tabs);
+    let entries = entries_win.get_mut(self.epoch, tabs_epoch, self.base, self.entries);
+    let rows = self.rows.get(self.epoch, tabs_epoch, rows_win);
+    (entries, rows)
   }
 }
 
@@ -670,7 +689,7 @@ mod tests {
       slabs.place(tab, resolution_capacity(3, 3));
       fill_entries(&mut slabs, tab);
     }
-    let (left, right) = slabs.resolution_windows().split_at(&tabs[1]);
+    let (left, right) = slabs.descs_windows().split_at(&tabs[1]);
     let [first, second] = &mut tabs;
     std::thread::scope(|scope| {
       scope.spawn(|| {
@@ -703,7 +722,7 @@ mod tests {
     slabs.place(&mut spilled, resolution_capacity(1, 1));
     fill_entries(&mut slabs, &mut spilled);
     assert_eq!(spilled.spills(), 2);
-    let (entries, descs) = slabs.resolution_windows().rows(&mut spilled);
+    let (entries, descs) = slabs.descs_windows().rows(&mut spilled);
     entries[1].resolution = descs[1].name;
     assert_eq!(
       slabs.entries(&spilled)[1].resolution,
@@ -720,10 +739,10 @@ mod tests {
     let mut foreign = Slabs::default();
     foreign.begin(resolution_capacity(3, 3));
     assert_eq!(foreign.entries_mut(&mut tabs), []);
-    let (entries, descs) = foreign.resolution_windows().rows(&mut tabs);
+    let (entries, descs) = foreign.descs_windows().rows(&mut tabs);
     assert_eq!(entries, []);
     assert_eq!(descs, []);
-    let (empty, _) = slabs.resolution_windows().split_at(&tabs);
+    let (empty, _) = slabs.descs_windows().split_at(&tabs);
     assert_eq!(empty.rows(&mut tabs).0, []);
 
     // Replacing a slab changes its epoch, invalidating prior placements.
