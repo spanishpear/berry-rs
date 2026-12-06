@@ -3,20 +3,20 @@
 //! The file is read into memory once, then the selected parse API is timed
 //! for N iterations (the parsed result is dropped *outside* the timed region
 //! and the drop is timed separately). `--include-read` additionally times
-//! `fs::read_to_string + parse`. `--stages` splits the work of one consumer
+//! reading plus parsing (the `file` API already includes its read/map).
+//! `--stages` splits the work of one consumer
 //! into the parse itself, a walk over every view (every entry, every field,
 //! every list element), the canonical dump, and the drop.
-//! `--api` selects what is timed: `berry::parse` with fresh buffers (`str`,
-//! default), `berry::parse_with` with recycled buffers (`reuse`, zero
-//! allocations in steady state) or `berry::parse_bytes` (`bytes`, UTF-8
-//! validation included).
+//! `--api` selects fresh string buffers (`str`, default), recycled buffers
+//! (`reuse`), UTF-8 validated bytes (`bytes`), or file I/O (`file`).
+//! `--mode extended` enables compact and instance-graph metadata.
 //!
 //! ```text
 //! cargo run --release -p berry-bench-bin --bin berry-parse-bench -- path/to/yarn.lock
 //! cargo run --release -p berry-bench-bin --features alloc-count --bin berry-parse-bench -- path --alloc
 //! ```
 
-use berry::{Buffers, Lockfile};
+use berry::{Buffers, Lockfile, ParseOptions};
 use clap::{Parser, ValueEnum};
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -117,10 +117,15 @@ mod counting {
 #[global_allocator]
 static GLOBAL: counting::Counting = counting::Counting;
 
-/// `--features mimalloc`: time under afm-tools' allocator.
+/// `--features mimalloc`: time the parser using mimalloc.
 #[cfg(all(feature = "mimalloc", not(feature = "alloc-count")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// Keep the allocator dependency used when both independent benchmark
+// features are checked together; allocation counting takes precedence.
+#[cfg(all(feature = "mimalloc", feature = "alloc-count"))]
+use mimalloc as _;
 
 #[derive(Parser, Debug)]
 #[allow(clippy::struct_excessive_bools)] // independent CLI switches
@@ -139,7 +144,7 @@ struct Args {
   #[arg(short, long, default_value_t = 3)]
   warmup: usize,
 
-  /// Also time `read_to_string + parse` for the same number of iterations
+  /// Also time reading + parsing (the file API already includes its read/map)
   #[arg(long)]
   include_read: bool,
 
@@ -159,6 +164,10 @@ struct Args {
   #[arg(long, value_enum, default_value_t = Api::Str)]
   api: Api,
 
+  /// Parsing behavior (standard is the default)
+  #[arg(long, value_enum, default_value_t = Mode::Standard)]
+  mode: Mode,
+
   /// Size of the rayon global pool (default: `RAYON_NUM_THREADS` or one
   /// thread per CPU); 1 makes every parse sequential
   #[arg(long)]
@@ -170,7 +179,7 @@ struct Args {
   table_stats: bool,
 
   /// Testing: time `berry::__parse_chunked` with chunks of about this many
-  /// bytes instead of the selected API (fresh buffers)
+  /// bytes instead of the selected API (fresh buffers, standard mode only)
   #[arg(long, value_name = "BYTES")]
   chunk_target: Option<usize>,
 
@@ -192,6 +201,22 @@ enum Api {
   /// `berry::parse_file` on the path: open, map or read, validate, parse
   /// (the timed region includes the I/O; the drop includes the unmap)
   File,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Mode {
+  Standard,
+  Extended,
+}
+
+impl Mode {
+  const fn options(self) -> ParseOptions {
+    match self {
+      Self::Standard => ParseOptions::standard(),
+      Self::Extended => ParseOptions::extended(),
+    }
+  }
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -232,11 +257,16 @@ fn peak_rss_bytes() -> Option<u64> {
   Some(kb * 1024)
 }
 
-fn time_parse(text: &str, args: &Args, iters: usize) -> (Vec<f64>, Vec<f64>) {
+fn time_parse(
+  text: &str,
+  args: &Args,
+  iters: usize,
+  buffers: &mut Buffers,
+) -> (Vec<f64>, Vec<f64>) {
   let (api, chunk) = (args.api, args.chunk_target);
+  let options = args.mode.options();
   let mut parse = Vec::with_capacity(iters);
   let mut drop_t = Vec::with_capacity(iters);
-  let mut buffers = Buffers::new();
   for _ in 0..iters {
     let t = Instant::now();
     if let Some(target) = chunk {
@@ -249,32 +279,32 @@ fn time_parse(text: &str, args: &Args, iters: usize) -> (Vec<f64>, Vec<f64>) {
     }
     match api {
       Api::Str => {
-        let res = black_box(berry::parse(black_box(text)));
+        let res = black_box(options.parse(black_box(text)));
         parse.push(t.elapsed().as_secs_f64());
         let t = Instant::now();
         drop(res);
         drop_t.push(t.elapsed().as_secs_f64());
       }
       Api::Bytes => {
-        let res = black_box(berry::parse_bytes(black_box(text.as_bytes())));
+        let res = black_box(options.parse_bytes(black_box(text.as_bytes())));
         parse.push(t.elapsed().as_secs_f64());
         let t = Instant::now();
         drop(res);
         drop_t.push(t.elapsed().as_secs_f64());
       }
       Api::File => {
-        let res = black_box(berry::parse_file(&args.lockfile));
+        let res = black_box(options.parse_file(&args.lockfile));
         parse.push(t.elapsed().as_secs_f64());
         let t = Instant::now();
         drop(res);
         drop_t.push(t.elapsed().as_secs_f64());
       }
       Api::Reuse => {
-        let res = black_box(berry::parse_with(black_box(text), &mut buffers));
+        let res = black_box(options.parse_with(black_box(text), buffers));
         parse.push(t.elapsed().as_secs_f64());
         let t = Instant::now();
         if let Ok(lockfile) = res {
-          buffers = lockfile.into_buffers();
+          *buffers = lockfile.into_buffers();
         }
         drop_t.push(t.elapsed().as_secs_f64());
       }
@@ -307,6 +337,18 @@ fn walk(lockfile: &Lockfile<'_>) -> usize {
     for (k, m) in e.peer_dependencies_meta() {
       acc += k.name().len() + usize::from(m.optional);
     }
+    for d in e.original_descriptors() {
+      acc += d.ident().name().len() + d.range().len();
+    }
+    for override_item in e.dependency_overrides() {
+      acc += override_item.name().len() + override_item.target().as_str().len();
+    }
+    for virtual_instance in e.virtuals() {
+      acc += virtual_instance.id().as_str().len();
+      for override_item in virtual_instance.overrides() {
+        acc += override_item.name().len() + override_item.target().as_str().len();
+      }
+    }
   }
   acc
 }
@@ -324,7 +366,15 @@ struct StageTimes {
 }
 
 /// Split one consumer run into stages (best of `reps` runs each).
-fn stage_times(text: &str, reps: usize) -> StageTimes {
+fn stage_times(text: &str, args: &Args, reps: usize) -> StageTimes {
+  let options = args.mode.options();
+  let mut buffers = Buffers::new();
+  if args.api == Api::Reuse
+    && args.chunk_target.is_none()
+    && let Ok(lockfile) = options.parse_with(text, &mut buffers)
+  {
+    buffers = lockfile.into_buffers();
+  }
   let mut best = StageTimes {
     parse_ms: f64::MAX,
     walk_ms: f64::MAX,
@@ -334,9 +384,19 @@ fn stage_times(text: &str, reps: usize) -> StageTimes {
   };
   for _ in 0..reps {
     let t = Instant::now();
-    let Ok(lockfile) = black_box(berry::parse(black_box(text))) else {
-      return StageTimes::default();
-    };
+    let lockfile = args.chunk_target.map_or_else(
+      || match args.api {
+        Api::Str => black_box(options.parse(black_box(text))).expect("stage parse"),
+        Api::Reuse => {
+          black_box(options.parse_with(black_box(text), &mut buffers)).expect("stage parse")
+        }
+        Api::Bytes => {
+          black_box(options.parse_bytes(black_box(text.as_bytes()))).expect("stage parse")
+        }
+        Api::File => black_box(options.parse_file(&args.lockfile)).expect("stage parse"),
+      },
+      |target| black_box(berry::__parse_chunked(black_box(text), target)).expect("stage parse"),
+    );
     best.parse_ms = best.parse_ms.min(t.elapsed().as_secs_f64() * 1e3);
     let t = Instant::now();
     black_box(walk(black_box(&lockfile)));
@@ -346,7 +406,11 @@ fn stage_times(text: &str, reps: usize) -> StageTimes {
     best.dump_ms = best.dump_ms.min(t.elapsed().as_secs_f64() * 1e3);
     best.entries = lockfile.len();
     let t = Instant::now();
-    drop(lockfile);
+    if args.api == Api::Reuse && args.chunk_target.is_none() {
+      buffers = lockfile.into_buffers();
+    } else {
+      drop(lockfile);
+    }
     best.drop_ms = best.drop_ms.min(t.elapsed().as_secs_f64() * 1e3);
   }
   best
@@ -368,10 +432,12 @@ struct AllocReport {
 #[cfg(feature = "alloc-count")]
 fn alloc_report(text: &str, args: &Args) -> AllocReport {
   let (api, chunk) = (args.api, args.chunk_target);
+  let options = args.mode.options();
   // For reuse, warm the buffers first: the steady state is measured.
   let mut buffers = Buffers::new();
   if api == Api::Reuse
-    && let Ok(lockfile) = berry::parse_with(text, &mut buffers)
+    && chunk.is_none()
+    && let Ok(lockfile) = options.parse_with(text, &mut buffers)
   {
     buffers = lockfile.into_buffers();
   }
@@ -379,19 +445,20 @@ fn alloc_report(text: &str, args: &Args) -> AllocReport {
   counting::reset();
   let res = match (chunk, api) {
     (Some(target), _) => black_box(berry::__parse_chunked(black_box(text), target)),
-    (None, Api::Str) => black_box(berry::parse(black_box(text))),
-    (None, Api::Reuse) => black_box(berry::parse_with(black_box(text), &mut buffers)),
-    (None, Api::Bytes) => black_box(berry::parse_bytes(black_box(text.as_bytes()))),
+    (None, Api::Str) => black_box(options.parse(black_box(text))),
+    (None, Api::Reuse) => black_box(options.parse_with(black_box(text), &mut buffers)),
+    (None, Api::Bytes) => black_box(options.parse_bytes(black_box(text.as_bytes()))),
     (None, Api::File) => {
-      let res = berry::parse_file_with(&args.lockfile, &mut buffers);
+      let res = black_box(options.parse_file(&args.lockfile)).expect("allocation parse");
       let s = counting::snapshot();
-      let spills = res.as_ref().map_or(0, berry::Lockfile::__spills);
+      let spills = res.__spills();
       drop(res);
       return report(s, before, spills);
     }
   };
+  let res = res.expect("allocation parse");
   let s = counting::snapshot();
-  let spills = res.as_ref().map_or(0, berry::Lockfile::__spills);
+  let spills = res.__spills();
   drop(res);
   report(s, before, spills)
 }
@@ -413,6 +480,11 @@ const fn report(s: counting::Snapshot, before: usize, spills: usize) -> AllocRep
 fn main() {
   let args = Args::parse();
   assert!(args.iters > 0, "--iters must be > 0");
+  if args.mode == Mode::Extended && args.chunk_target.is_some() {
+    eprintln!("--chunk-target supports only --mode standard");
+    std::process::exit(2);
+  }
+  let options = args.mode.options();
   if let Some(n) = args.threads
     && let Err(e) = rayon::ThreadPoolBuilder::new()
       .num_threads(n)
@@ -422,9 +494,9 @@ fn main() {
     std::process::exit(2);
   }
 
-  if args.once && args.api == Api::File {
+  if args.once && args.api == Api::File && args.chunk_target.is_none() {
     // The process-level target for `hyperfine`: open, map/read, parse, exit.
-    match berry::parse_file(&args.lockfile) {
+    match options.parse_file(&args.lockfile) {
       Ok(lf) => {
         black_box(&lf);
         if !lf.remaining().trim().is_empty() {
@@ -448,11 +520,11 @@ fn main() {
   let bytes = text.len();
 
   if args.table_stats {
-    let Ok(lf) = berry::parse(&text) else {
+    let Ok(lf) = options.parse(&text) else {
       eprintln!("parse error");
       std::process::exit(1);
     };
-    let mut t = [0usize; 7];
+    let mut t = [0usize; 11];
     for e in &lf {
       t[0] += 1;
       t[1] += e.descriptors().len();
@@ -461,6 +533,18 @@ fn main() {
       t[4] += e.bin().len();
       t[5] += e.dependencies_meta().len();
       t[6] += e.peer_dependencies_meta().len();
+      t[7] += e.original_descriptors().len();
+      t[8] += e.dependency_overrides().len();
+      t[9] += e.virtuals().len();
+      // Virtual overrides share the same slab as dependency overrides.
+      for virtual_instance in e.virtuals() {
+        t[8] += virtual_instance.overrides().len();
+      }
+      t[10] += usize::from(
+        !e.original_descriptors().is_empty()
+          || !e.dependency_overrides().is_empty()
+          || !e.virtuals().is_empty(),
+      );
     }
     let names = [
       "entries",
@@ -470,6 +554,10 @@ fn main() {
       "bins",
       "dmeta",
       "pmeta",
+      "original_descriptors",
+      "override_rows",
+      "virtuals",
+      "graph_entries_nonempty",
     ];
     for (n, c) in names.iter().zip(t) {
       println!(
@@ -481,7 +569,16 @@ fn main() {
   }
 
   if args.once {
-    let Ok(lf) = berry::parse(black_box(&text)) else {
+    let res = if let Some(target) = args.chunk_target {
+      berry::__parse_chunked(black_box(&text), target)
+    } else {
+      match args.api {
+        Api::Str | Api::File => options.parse(black_box(&text)),
+        Api::Reuse => options.parse_with(black_box(&text), &mut Buffers::new()),
+        Api::Bytes => options.parse_bytes(black_box(text.as_bytes())),
+      }
+    };
+    let Ok(lf) = res else {
       eprintln!("parse error");
       std::process::exit(1);
     };
@@ -495,7 +592,7 @@ fn main() {
   }
 
   // Sanity check once, outside timing: report incomplete parses loudly.
-  let (leftover, entries) = match berry::parse(&text) {
+  let (leftover, entries) = match options.parse(&text) {
     Ok(lf) => (lf.remaining().trim().len(), lf.len()),
     Err(e) => {
       eprintln!("parse error: {e}");
@@ -503,20 +600,49 @@ fn main() {
     }
   };
 
+  let mut buffers = Buffers::new();
   if args.warmup > 0 {
-    drop(time_parse(&text, &args, args.warmup));
+    drop(time_parse(&text, &args, args.warmup, &mut buffers));
   }
 
-  let (mut parse_s, mut drop_s) = time_parse(&text, &args, args.iters);
+  let (mut parse_s, mut drop_s) = time_parse(&text, &args, args.iters, &mut buffers);
   let parse = stats(&mut parse_s, bytes);
   let drop_stats = stats(&mut drop_s, bytes);
 
   let read_parse = args.include_read.then(|| {
     let mut samples = Vec::with_capacity(args.iters);
+    let mut buffers = Buffers::new();
+    if args.api == Api::Reuse
+      && args.chunk_target.is_none()
+      && let Ok(lockfile) = options.parse_with(&text, &mut buffers)
+    {
+      buffers = lockfile.into_buffers();
+    }
     for _ in 0..args.iters {
       let t = Instant::now();
+      // The file API already includes its own read/map operation.
+      if args.api == Api::File && args.chunk_target.is_none() {
+        let res = black_box(options.parse_file(&args.lockfile));
+        samples.push(t.elapsed().as_secs_f64());
+        drop(res);
+        continue;
+      }
       let s = std::fs::read_to_string(&args.lockfile).expect("read");
-      let res = black_box(berry::parse(black_box(&s)));
+      if args.api == Api::Reuse && args.chunk_target.is_none() {
+        let res = black_box(options.parse_with(black_box(&s), &mut buffers));
+        samples.push(t.elapsed().as_secs_f64());
+        if let Ok(lockfile) = res {
+          buffers = lockfile.into_buffers();
+        }
+        continue;
+      }
+      let res = if let Some(target) = args.chunk_target {
+        berry::__parse_chunked(black_box(&s), target)
+      } else if args.api == Api::Bytes {
+        options.parse_bytes(black_box(s.as_bytes()))
+      } else {
+        options.parse(black_box(&s))
+      };
       samples.push(t.elapsed().as_secs_f64());
       drop(res);
       drop(s);
@@ -524,7 +650,9 @@ fn main() {
     stats(&mut samples, bytes)
   });
 
-  let stages = args.stages.then(|| stage_times(&text, args.iters.min(10)));
+  let stages = args
+    .stages
+    .then(|| stage_times(&text, &args, args.iters.min(10)));
 
   #[cfg(feature = "alloc-count")]
   let allocs = args.alloc.then(|| alloc_report(&text, &args));
@@ -540,6 +668,7 @@ fn main() {
     let mut obj = serde_json::json!({
       "file_bytes": bytes,
       "api": args.api,
+      "mode": args.mode,
       "threads": rayon::current_num_threads(),
       "entries": entries,
       "unparsed_non_whitespace_bytes": leftover,
@@ -569,6 +698,7 @@ fn main() {
     "file: {} ({bytes} bytes, {entries} entries, {leftover} unparsed bytes)",
     args.lockfile.display()
   );
+  let _ = writeln!(out, "mode: {:?}", args.mode);
   let _ = writeln!(
     out,
     "parse only ({:?} API, {} iters, drop excluded): min {:.3} ms  median {:.3} ms  mean {:.3} ms  max {:.3} ms  | {:.1} MB/s median, {:.1} MB/s best",
@@ -624,6 +754,134 @@ fn main() {
   print!("{out}");
 }
 
+#[cfg(test)]
+mod mode_tests {
+  use super::{Api, Args, Mode, stage_times, time_parse, walk};
+  use berry::Buffers;
+  use clap::Parser as _;
+  use std::io::Write as _;
+  use std::path::PathBuf;
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  struct TempFile(PathBuf);
+
+  impl TempFile {
+    fn new(contents: &str) -> Self {
+      static NEXT: AtomicU64 = AtomicU64::new(0);
+      loop {
+        let path = std::env::temp_dir().join(format!(
+          "berry-parse-bench-{}-{}.lock",
+          std::process::id(),
+          NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+          .write(true)
+          .create_new(true)
+          .open(&path)
+        {
+          Ok(mut file) => {
+            let guard = Self(path);
+            file.write_all(contents.as_bytes()).expect("write fixture");
+            return guard;
+          }
+          Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+          Err(e) => panic!("create isolated fixture: {e}"),
+        }
+      }
+    }
+  }
+
+  impl Drop for TempFile {
+    fn drop(&mut self) {
+      std::fs::remove_file(&self.0).expect("remove isolated fixture");
+    }
+  }
+
+  const COMPACT: &str = concat!(
+    "# This file is generated by running \"yarn install\" inside your project.\n",
+    "# Manual changes might be lost - proceed with caution!\n\n",
+    "__metadata:\n",
+    "  version: 8\n",
+    "  cacheKey: 10\n",
+    "  instanceGraph: 1\n",
+    "  compactLockfile: workspaceResolutions, npmResolutions\n\n",
+    "\"app@workspace:^, app@workspace:packages/app\":\n",
+    "  version: 1.0.0\n\n",
+    "\"pkg@npm:^1\":\n",
+    "  version: 1.2.3\n",
+    "  originalDescriptors:\n",
+    "    - \"pkg@npm:^1\"\n",
+    "  dependencyOverrides:\n",
+    "    dep: \"virtual:peer-one\"\n",
+    "  virtuals:\n",
+    "    peer-one:\n",
+    "      dep: \"pkg@npm:1.2.3\"\n",
+  );
+
+  #[test]
+  fn extended_mode_parses_all_apis_and_stages_on_compact_input() {
+    let standard = Mode::Standard.options().parse(COMPACT).unwrap();
+    assert_ne!(standard.remaining().trim(), "");
+    let extended = Mode::Extended.options().parse(COMPACT).unwrap();
+    assert_eq!(extended.remaining(), "");
+    assert_eq!(extended.len(), 2);
+    assert_eq!(
+      extended.entry(0).unwrap().resolution(),
+      Some("app@workspace:packages/app")
+    );
+    assert_eq!(
+      extended.entry(1).unwrap().resolution(),
+      Some("pkg@npm:1.2.3")
+    );
+    let graph = extended.entry(1).unwrap();
+    assert_eq!(graph.original_descriptors().len(), 1);
+    assert_eq!(graph.dependency_overrides().len(), 1);
+    assert_eq!(graph.virtuals().len(), 1);
+    let without_graph = COMPACT.replace(
+      concat!(
+        "  originalDescriptors:\n",
+        "    - \"pkg@npm:^1\"\n",
+        "  dependencyOverrides:\n",
+        "    dep: \"virtual:peer-one\"\n",
+        "  virtuals:\n",
+        "    peer-one:\n",
+        "      dep: \"pkg@npm:1.2.3\"\n"
+      ),
+      "",
+    );
+    let baseline = Mode::Extended.options().parse(&without_graph).unwrap();
+    assert!(walk(&extended) > walk(&baseline));
+
+    let path = TempFile::new(COMPACT);
+    for api in [Api::Str, Api::Reuse, Api::Bytes, Api::File] {
+      let args = Args::try_parse_from([
+        "berry-parse-bench",
+        path.0.to_str().unwrap(),
+        "--mode",
+        "extended",
+        "--api",
+        match api {
+          Api::Str => "str",
+          Api::Reuse => "reuse",
+          Api::Bytes => "bytes",
+          Api::File => "file",
+        },
+      ])
+      .unwrap();
+      assert_eq!(args.mode, Mode::Extended);
+      let mut buffers = Buffers::new();
+      let (parse, drop) = time_parse(COMPACT, &args, 2, &mut buffers);
+      assert_eq!(parse.len(), 2);
+      assert_eq!(drop.len(), 2);
+      let (parse, drop) = time_parse(COMPACT, &args, 1, &mut buffers);
+      assert_eq!(parse.len(), 1);
+      assert_eq!(drop.len(), 1);
+      assert_eq!(stage_times(COMPACT, &args, 2).entries, 2);
+    }
+    assert_eq!(serde_json::to_value(Mode::Extended).unwrap(), "extended");
+  }
+}
+
 #[cfg(all(test, feature = "alloc-count"))]
 mod tests {
   use super::counting;
@@ -650,7 +908,7 @@ mod tests {
   fn parse_roundtrip_has_no_leftover_with_alloc_counting() {
     let text = "# This file is generated by running \"yarn install\" inside your project.\n# Manual changes might be lost - proceed with caution!\n\n__metadata:\n  version: 8\n  cacheKey: 10\n\n\"a@npm:^1\":\n  version: 1.0.0\n  resolution: \"a@npm:1.0.0\"\n  languageName: node\n  linkType: hard\n";
     let lf = berry::parse(text).expect("parse");
-    assert!(lf.remaining().trim().is_empty());
+    assert_eq!(lf.remaining().trim(), "");
     assert_eq!(lf.len(), 1);
   }
 }

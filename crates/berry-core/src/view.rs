@@ -10,10 +10,11 @@
 //! stored them in `HashMap`s, where the last occurrence of a key won; `get`
 //! (and [`Dependencies::last_wins`]) give that same last-wins result.
 
+use crate::graph::{Overrides, Virtuals};
 use crate::ident::{Descriptor, Ident, Locator};
 use crate::scan::{
-  EntryRec, META_BUILT, META_OPTIONAL, META_UNPLUGGED, NameRange, PackedMeta, Range32, Span,
-  unpack_meta,
+  EntryRec, GraphRec, META_BUILT, META_OPTIONAL, META_UNPLUGGED, NameRange, PackedMeta, Range32,
+  Span, Text, unpack_meta,
 };
 use crate::table::{SegTabs, Slabs};
 use std::fmt;
@@ -65,11 +66,11 @@ fn table<T>(v: &[T], r: Range32) -> &[T] {
 }
 
 #[inline]
-fn descriptor<'l>(src: &'l str, d: &NameRange) -> Descriptor<'l> {
+fn descriptor<'l>(src: Text<'l>, d: &NameRange) -> Descriptor<'l> {
   let s = d.name.start as usize;
   let e = (d.range.start + d.range.len) as usize;
   Descriptor::from_text(
-    src.get(s..e).unwrap_or(""),
+    src.slice(s, e),
     d.name.len,
     d.range.start.saturating_sub(d.name.start),
   )
@@ -95,7 +96,7 @@ fn peer_dependency_meta(m: PackedMeta) -> PeerDependencyMeta {
 /// line) and its package fields.
 #[derive(Clone, Copy)]
 pub struct EntryView<'l> {
-  src: &'l str,
+  src: Text<'l>,
   slabs: &'l Slabs,
   tabs: &'l SegTabs,
   rec: &'l EntryRec,
@@ -104,7 +105,7 @@ pub struct EntryView<'l> {
 impl<'l> EntryView<'l> {
   #[inline]
   pub(crate) const fn new(
-    src: &'l str,
+    src: Text<'l>,
     slabs: &'l Slabs,
     tabs: &'l SegTabs,
     rec: &'l EntryRec,
@@ -125,6 +126,50 @@ impl<'l> EntryView<'l> {
       src: self.src,
       items: table(self.slabs.descs(self.tabs), self.rec.descs),
     }
+  }
+
+  #[inline]
+  fn graph(&self) -> GraphRec {
+    self
+      .slabs
+      .graphs(self.tabs)
+      .get(self.rec.graph as usize)
+      .copied()
+      .unwrap_or(GraphRec::EMPTY)
+  }
+
+  /// Original descriptors from the embedded instance graph, in source order.
+  #[inline]
+  #[must_use]
+  pub fn original_descriptors(&self) -> Descriptors<'l> {
+    Descriptors {
+      src: self.src,
+      items: table(
+        self.slabs.odescs(self.tabs),
+        self.graph().original_descriptors,
+      ),
+    }
+  }
+
+  /// Dependency override targets in the embedded instance graph.
+  #[inline]
+  #[must_use]
+  pub fn dependency_overrides(&self) -> Overrides<'l> {
+    Overrides::new(
+      self.src,
+      table(self.slabs.overrides(self.tabs), self.graph().overrides),
+    )
+  }
+
+  /// Virtual instances and their dependency overrides.
+  #[inline]
+  #[must_use]
+  pub fn virtuals(&self) -> Virtuals<'l> {
+    Virtuals::new(
+      self.src,
+      self.slabs.overrides(self.tabs),
+      table(self.slabs.virts(self.tabs), self.graph().virtuals),
+    )
   }
 
   /// `version`, quotes stripped.
@@ -248,6 +293,9 @@ impl fmt::Debug for EntryView<'_> {
       .field("bin", &self.bin())
       .field("dependencies_meta", &self.dependencies_meta())
       .field("peer_dependencies_meta", &self.peer_dependencies_meta())
+      .field("original_descriptors", &self.original_descriptors())
+      .field("dependency_overrides", &self.dependency_overrides())
+      .field("virtuals", &self.virtuals())
       .finish()
   }
 }
@@ -261,7 +309,7 @@ macro_rules! list_view {
     $(#[$doc])*
     #[derive(Clone, Copy)]
     pub struct $name<'l> {
-      src: &'l str,
+      src: Text<'l>,
       items: &'l [$rec],
     }
 
@@ -292,7 +340,7 @@ macro_rules! list_view {
 
       #[inline]
       #[allow(clippy::redundant_closure_call)]
-      fn make($src: &'l str, $r: &'l $rec) -> $item {
+      fn make($src: Text<'l>, $r: &'l $rec) -> $item {
         $make
       }
     }
@@ -324,7 +372,7 @@ macro_rules! list_view {
     #[doc = concat!("Iterator over a [`", stringify!($name), "`].")]
     #[derive(Clone)]
     pub struct $iter<'l> {
-      src: &'l str,
+      src: Text<'l>,
       inner: std::slice::Iter<'l, $rec>,
     }
 
@@ -593,7 +641,7 @@ impl fmt::Debug for LastWins<'_> {
 /// ([`Dependencies::lookup`]). Holds the last occurrence of each name.
 #[derive(Clone)]
 pub struct DependencyLookup<'l> {
-  src: &'l str,
+  src: Text<'l>,
   /// Sorted by name, one line per name (its last occurrence).
   lines: Vec<&'l NameRange>,
 }

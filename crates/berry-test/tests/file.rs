@@ -126,7 +126,7 @@ fn the_read_buffer_is_reused() {
     ptr,
     "the second (smaller) file reuses the read buffer"
   );
-  assert!(!second.is_empty());
+  assert_ne!(second.len(), 0);
 }
 
 #[test]
@@ -137,10 +137,10 @@ fn lockfiles_from_files_are_static_and_send() {
     &std::fs::read(fixtures_dir().join("berry.lock")).unwrap(),
   );
   let lockfiles = {
-    let paths = [p, small.clone()];
+    let paths = [&p, &small];
     [
-      berry::parse_file(&paths[0]).unwrap(),
-      berry::parse_file(&paths[1]).unwrap(),
+      berry::parse_file(paths[0]).unwrap(),
+      berry::parse_file(paths[1]).unwrap(),
     ]
   };
   std::fs::remove_file(&small).unwrap(); // the read copy does not need the file
@@ -222,7 +222,7 @@ fn invalid_utf8_is_reported_on_both_paths() {
     ),
     ("utf8-large.yarn.lock", large().as_bytes().to_vec()),
   ] {
-    let mut b = text.clone();
+    let mut b = text;
     let at = b.len() * 2 / 3;
     b[at] = 0xff;
     let p = write(name, &b);

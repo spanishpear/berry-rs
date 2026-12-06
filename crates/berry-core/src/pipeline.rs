@@ -9,6 +9,7 @@
 //! is the sequential one for any split.
 
 use crate::error::{Error, ErrorKind};
+use crate::options::ParseOptions;
 use crate::scan::{self, MAX_INPUT_LEN, Outcome, Preamble, len32, scan_range};
 use crate::table::{self, SegTabs, Slabs, Wins};
 
@@ -16,6 +17,8 @@ use crate::table::{self, SegTabs, Slabs, Wins};
 #[derive(Debug)]
 pub struct Segment {
   pub tabs: SegTabs,
+  /// Synthetic text generated for this segment by optional derivation.
+  pub(crate) arena: String,
   /// Index of the segment's first entry in the lockfile.
   pub base: u32,
   /// The entries starting in `[start, stop)` belong here.
@@ -34,6 +37,7 @@ impl Default for Segment {
   fn default() -> Self {
     Self {
       tabs: SegTabs::default(),
+      arena: String::new(),
       base: 0,
       start: 0,
       stop: 0,
@@ -69,16 +73,18 @@ pub fn run(
   slabs: &mut Slabs,
   segs: &mut Vec<Segment>,
   plan: Plan<'_>,
+  options: ParseOptions,
 ) -> Result<Run, Error> {
   if src.len() > MAX_INPUT_LEN {
     return Err(Error::new(ErrorKind::InputTooLarge, 0));
   }
-  let pre = scan::preamble(src)?;
+  let pre = scan::preamble(src, options, false)?;
+  let graph = pre.instance_graph.is_some();
   let n = plan_chunks(src, pre.body, plan, segs);
   let segs = &mut segs[..n];
-  place_tables(slabs, segs);
-  scan(src, segs, slabs.wins());
-  let (used, len, entries_end) = stitch(src, slabs, segs)?;
+  place_tables(slabs, segs, graph);
+  scan(src, segs, slabs.wins(), graph);
+  let (used, len, entries_end) = stitch(src, slabs, segs, graph)?;
   let tail = src
     .get(entries_end as usize..)
     .unwrap_or("")
@@ -183,36 +189,36 @@ fn next_boundary(b: &[u8], from: usize) -> Option<usize> {
 }
 
 /// Size the slabs and give every chunk its windows.
-fn place_tables(slabs: &mut Slabs, segs: &mut [Segment]) {
-  let mut total = [0; 7];
+fn place_tables(slabs: &mut Slabs, segs: &mut [Segment], graph: bool) {
+  let mut total = [0; table::TABLES];
   for seg in segs.iter() {
-    for (t, w) in total.iter_mut().zip(table::wanted(seg.len())) {
+    for (t, w) in total.iter_mut().zip(table::wanted(seg.len(), graph)) {
       *t += w;
     }
   }
   slabs.begin(total);
   for seg in segs.iter_mut() {
-    let want = table::wanted(seg.len());
+    let want = table::wanted(seg.len(), graph);
     slabs.place(&mut seg.tabs, want);
   }
 }
 
 /// Scan each chunk into its own windows, in parallel if there are several.
-fn scan(src: &str, segs: &mut [Segment], wins: Wins<'_>) {
+fn scan(src: &str, segs: &mut [Segment], wins: Wins<'_>, graph: bool) {
   match segs {
     [] => {}
-    [seg] => scan_chunk(src, seg, wins),
+    [seg] => scan_chunk(src, seg, wins, graph),
     _ => {
       let (a, b) = segs.split_at_mut(segs.len() / 2);
       let (wa, wb) = wins.split_at(&b[0].tabs);
-      rayon::join(|| scan(src, a, wa), || scan(src, b, wb));
+      rayon::join(|| scan(src, a, wa, graph), || scan(src, b, wb, graph));
     }
   }
 }
 
-fn scan_chunk(src: &str, seg: &mut Segment, wins: Wins<'_>) {
+fn scan_chunk(src: &str, seg: &mut Segment, wins: Wins<'_>, graph: bool) {
   let mut ix = seg.tabs.open(wins);
-  seg.outcome = scan_range(src, seg.start as usize, seg.stop as usize, &mut ix);
+  seg.outcome = scan_range(src, seg.start as usize, seg.stop as usize, &mut ix, graph);
 }
 
 /// Walk the chunks with the sequential cursor (see the module docs).
@@ -221,6 +227,7 @@ fn stitch(
   src: &str,
   slabs: &mut Slabs,
   segs: &mut [Segment],
+  graph: bool,
 ) -> Result<(usize, usize, u32), Error> {
   let mut cursor = segs.first().map_or(0, |s| s.start);
   let mut len = 0usize;
@@ -229,9 +236,10 @@ fn stitch(
     if seg.start != cursor {
       if seg.stop <= cursor {
         seg.tabs.clear();
+        seg.arena.clear();
         continue;
       }
-      repair(src, slabs, seg, cursor);
+      repair(src, slabs, seg, cursor, graph);
     }
     len += slabs.entries(&seg.tabs).len();
     match seg.outcome {
@@ -246,10 +254,11 @@ fn stitch(
 /// Scan the chunk again from `cursor`, which is inside it.
 #[cold]
 #[inline(never)]
-fn repair(src: &str, slabs: &mut Slabs, seg: &mut Segment, cursor: u32) {
+fn repair(src: &str, slabs: &mut Slabs, seg: &mut Segment, cursor: u32, graph: bool) {
   seg.start = cursor;
+  seg.arena.clear();
   let wins = slabs.wins_for(&seg.tabs);
-  scan_chunk(src, seg, wins);
+  scan_chunk(src, seg, wins, graph);
 }
 
 #[cfg(test)]
@@ -325,7 +334,13 @@ mod tests {
 
   fn run_split(src: &str, starts: &[usize]) -> (Store, Result<Run, Error>) {
     let (mut slabs, mut segs) = (Slabs::default(), Vec::new());
-    let r = run(src, &mut slabs, &mut segs, Plan::Starts(starts));
+    let r = run(
+      src,
+      &mut slabs,
+      &mut segs,
+      Plan::Starts(starts),
+      ParseOptions::standard(),
+    );
     (Store { slabs, segs }, r)
   }
 

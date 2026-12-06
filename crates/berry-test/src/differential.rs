@@ -107,7 +107,10 @@ pub fn same_lockfile(a: &berry::Lockfile<'_>, b: &berry::Lockfile<'_>) -> Result
       (b.len(), b.entries_end(), b.remaining().len())
     ));
   }
-  if a.metadata() != b.metadata() {
+  if a.metadata() != b.metadata()
+    || a.instance_graph() != b.instance_graph()
+    || a.compact() != b.compact()
+  {
     return Err("preamble differs".to_owned());
   }
   for (n, (x, y)) in a.entries().zip(b.entries()).enumerate() {
@@ -128,7 +131,16 @@ pub fn same_lockfile(a: &berry::Lockfile<'_>, b: &berry::Lockfile<'_>) -> Result
       && x
         .peer_dependencies_meta()
         .iter()
-        .eq(y.peer_dependencies_meta().iter());
+        .eq(y.peer_dependencies_meta().iter())
+      && x
+        .original_descriptors()
+        .iter()
+        .eq(y.original_descriptors().iter())
+      && x
+        .dependency_overrides()
+        .iter()
+        .eq(y.dependency_overrides().iter())
+      && x.virtuals().iter().eq(y.virtuals().iter());
     if !same {
       return Err(format!("entry {n} differs"));
     }
@@ -171,6 +183,9 @@ pub fn view_consistency(lf: &berry::Lockfile<'_>) -> Result<(), String> {
     }
     if e.descriptors().first() != e.descriptors().get(0) {
       return fail("descriptors first");
+    }
+    if let Err(what) = graph_consistency(e) {
+      return fail(what);
     }
     for deps in [e.dependencies(), e.peer_dependencies()] {
       let all: Vec<_> = deps.iter().collect();
@@ -217,6 +232,39 @@ pub fn view_consistency(lf: &berry::Lockfile<'_>) -> Result<(), String> {
     }
     if format!("{e:?}").is_empty() {
       return fail("Debug");
+    }
+  }
+  Ok(())
+}
+
+fn graph_consistency(e: berry::EntryView<'_>) -> Result<(), &'static str> {
+  if e.original_descriptors().iter().count() != e.original_descriptors().len() {
+    return Err("original descriptors count");
+  }
+  let overrides = e.dependency_overrides();
+  if overrides.iter().count() != overrides.len() {
+    return Err("override count");
+  }
+  for item in overrides {
+    let expected = overrides.iter().rev().find(|row| row.name() == item.name());
+    if overrides.get(item.name()) != expected.map(berry::DependencyOverride::target) {
+      return Err("override last-wins");
+    }
+  }
+  let virtuals = e.virtuals();
+  if virtuals.iter().count() != virtuals.len() {
+    return Err("virtual count");
+  }
+  for virtual_instance in virtuals {
+    let expected = virtuals
+      .iter()
+      .rev()
+      .find(|v| v.name() == virtual_instance.name());
+    let actual = virtuals.get(virtual_instance.name());
+    if actual.map(|v| v.iter().collect::<Vec<_>>())
+      != expected.map(|v| v.overrides().iter().collect::<Vec<_>>())
+    {
+      return Err("virtual last-wins");
     }
   }
   Ok(())
@@ -287,6 +335,16 @@ const FRAGMENTS: &[&str] = &[
   "\u{b}",
   "\u{c}",
   "npm:",
+  "  instanceGraph: 1\n",
+  "  compactLockfile: workspaceEdges, workspaceResolutions, npmResolutions\n",
+  "  originalDescriptors:\n",
+  "    - \"pkg@npm:^1\"\n",
+  "  dependencyOverrides:\n",
+  "    dep: \"virtual:peer-one\"\n",
+  "  virtuals:\n",
+  "    peer-one:\n",
+  "      dep: \"pkg@npm:1.0.0\"\n",
+  "    peer-two: {}\n",
   "  version: 1.0.0\n",
   "  resolution: \"x@npm:1.0.0\"\n",
   "  resolution: \"@s/x@npm:1.0.0\"\n",

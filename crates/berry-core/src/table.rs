@@ -8,10 +8,10 @@
 //! moves to its own `Vec` (the spill).
 //!
 //! Slabs are never initialized as a whole, so unused window capacity is
-//! never touched. Reading a window back is the one `unsafe` operation
-//! ([`assume_init`]); it is sound by the invariant on [`Win`].
+//! never touched. Borrowing initialized rows, shared or mutable, uses the
+//! invariant on [`Win`] to avoid copying them out of their windows.
 
-use crate::scan::{EntryRec, NameRange, PackedMeta, Span};
+use crate::scan::{EntryRec, GraphRec, NameRange, PackedMeta, Span, VirtualRec};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,6 +23,16 @@ unsafe fn assume_init<T>(s: &[MaybeUninit<T>]) -> &[T] {
   // SAFETY: `MaybeUninit<T>` has the layout of `T`, and the caller
   // guarantees every element is initialized.
   unsafe { &*(std::ptr::from_ref(s) as *const [T]) }
+}
+
+/// # Safety
+///
+/// Every element of `s` must have been initialized.
+#[inline]
+unsafe fn assume_init_mut<T>(s: &mut [MaybeUninit<T>]) -> &mut [T] {
+  // SAFETY: `MaybeUninit<T>` has the layout of `T`; the caller guarantees
+  // initialization, and the exclusive input borrow covers the output slice.
+  unsafe { &mut *(std::ptr::from_mut(s) as *mut [T]) }
 }
 
 /// Source of slab epochs; 0 means "never placed".
@@ -66,6 +76,32 @@ impl<T> Win<T> {
 
   fn spill_bytes(&self) -> usize {
     self.spill.capacity() * size_of::<T>()
+  }
+
+  /// Borrow initialized rows in a disjoint part of the owning slab.
+  fn get_mut<'w>(
+    &'w mut self,
+    epoch: u64,
+    tabs_epoch: u64,
+    base: usize,
+    window: &'w mut [MaybeUninit<T>],
+  ) -> &'w mut [T] {
+    if self.spilled {
+      return &mut self.spill;
+    }
+    if epoch == 0 || tabs_epoch != epoch {
+      return &mut [];
+    }
+    let Some(start) = self.off.checked_sub(base) else {
+      return &mut [];
+    };
+    match window.get_mut(start..start.saturating_add(self.len)) {
+      // SAFETY: the matching epoch and `Win` invariant guarantee that
+      // these `len` elements were written. `window` and `self` are exclusively
+      // borrowed, and the returned slice cannot outlive either borrow.
+      Some(rows) => unsafe { assume_init_mut(rows) },
+      None => &mut [],
+    }
   }
 }
 
@@ -125,7 +161,10 @@ impl<T: Copy> Drop for Table<'_, T> {
   }
 }
 
-/// Defines the per-kind structs, so that the seven kinds are listed once.
+/// Number of tables in each segment.
+pub const TABLES: usize = 11;
+
+/// Defines the per-kind structs, so that the eleven kinds are listed once.
 macro_rules! tables {
   ($($name:ident: $t:ty),* $(,)?) => {
     /// The tables of one segment while it is scanned.
@@ -226,7 +265,7 @@ macro_rules! tables {
       /// Make every slab hold at least `want` elements and start placing
       /// windows from offset 0. A failed allocation leaves the slab empty:
       /// its tables spill.
-      pub fn begin(&mut self, want: [usize; 7]) {
+      pub fn begin(&mut self, want: [usize; TABLES]) {
         let [$($name),*] = want;
         if self.epoch == 0 || $(self.$name.0.len() < $name)||* {
           $(if self.$name.0.len() < $name {
@@ -238,7 +277,7 @@ macro_rules! tables {
       }
 
       /// Give `tabs` the next windows of up to `want` elements per kind.
-      pub fn place(&mut self, tabs: &mut SegTabs, want: [usize; 7]) {
+      pub fn place(&mut self, tabs: &mut SegTabs, want: [usize; TABLES]) {
         let [$($name),*] = want;
         tabs.epoch = self.epoch;
         $({
@@ -299,6 +338,75 @@ tables! {
   bins: NameRange,
   dmeta: (Span, PackedMeta),
   pmeta: (Span, PackedMeta),
+  odescs: NameRange,
+  overrides: NameRange,
+  virts: VirtualRec,
+  graphs: GraphRec,
+}
+
+impl Slabs {
+  /// Split entry mutation from descriptor reads without allocating or spilling.
+  pub fn resolution_windows(&mut self) -> ResolutionWindows<'_> {
+    ResolutionWindows {
+      epoch: self.epoch,
+      base: 0,
+      entries: &mut self.entries.0,
+      descs: &self.descs,
+    }
+  }
+
+  /// Mutate a segment's initialized entry rows in place.
+  pub fn entries_mut<'w>(&'w mut self, tabs: &'w mut SegTabs) -> &'w mut [EntryRec] {
+    self
+      .entries
+      .get_mut(self.epoch, tabs.epoch, &mut tabs.entries)
+  }
+}
+
+/// Disjoint entry storage and shared descriptor storage for resolution updates.
+///
+/// The slab epoch and absolute base are retained through every split, so
+/// even a foreign or incomplete window cannot expose uninitialized rows.
+pub struct ResolutionWindows<'w> {
+  epoch: u64,
+  base: usize,
+  entries: &'w mut [MaybeUninit<EntryRec>],
+  descs: &'w Slab<NameRange>,
+}
+
+impl<'w> ResolutionWindows<'w> {
+  /// Split before one segment's entry window for parallel mutation.
+  pub fn split_at(self, at: &SegTabs) -> (Self, Self) {
+    let offset = at
+      .entries
+      .off
+      .saturating_sub(self.base)
+      .min(self.entries.len());
+    let (left, right) = self.entries.split_at_mut(offset);
+    (
+      Self {
+        epoch: self.epoch,
+        base: self.base,
+        entries: left,
+        descs: self.descs,
+      },
+      Self {
+        epoch: self.epoch,
+        base: self.base + offset,
+        entries: right,
+        descs: self.descs,
+      },
+    )
+  }
+
+  /// Borrow one segment's initialized entries and descriptors.
+  pub fn rows(self, tabs: &'w mut SegTabs) -> (&'w mut [EntryRec], &'w [NameRange]) {
+    let entries = tabs
+      .entries
+      .get_mut(self.epoch, tabs.epoch, self.base, self.entries);
+    let descs = self.descs.get(self.epoch, tabs.epoch, &tabs.descs);
+    (entries, descs)
+  }
 }
 
 /// One kind's buffer, never initialized as a whole (see [`Win`]).
@@ -335,6 +443,11 @@ impl<T> Slab<T> {
       None => &[],
     }
   }
+
+  /// Borrow only initialized rows, retaining both window and spill storage.
+  fn get_mut<'w>(&'w mut self, epoch: u64, tabs_epoch: u64, w: &'w mut Win<T>) -> &'w mut [T] {
+    w.get_mut(epoch, tabs_epoch, 0, &mut self.0)
+  }
 }
 
 /// Rows to reserve for a chunk of `bytes` bytes, in table order.
@@ -342,8 +455,13 @@ impl<T> Slab<T> {
 /// Large lockfiles average about 900 bytes per entry, but their densest
 /// chunks have 260, and one dependency line per 41 to 70 bytes. Unused
 /// capacity is never touched, so these bounds are generous.
-pub const fn wanted(bytes: usize) -> [usize; 7] {
+pub const fn wanted(bytes: usize, graph: bool) -> [usize; TABLES] {
   let entries = bytes / 192 + 16;
+  let (odescs, overrides, virts, graphs) = if graph {
+    (bytes / 128 + 16, bytes / 24 + 16, bytes / 64 + 16, entries)
+  } else {
+    (0, 0, 0, 0)
+  };
   [
     entries,
     entries * 2 + bytes / 256 + 64,
@@ -352,12 +470,67 @@ pub const fn wanted(bytes: usize) -> [usize; 7] {
     bytes / 256 + 16,
     bytes / 256 + 16,
     bytes / 256 + 16,
+    odescs,
+    overrides,
+    virts,
+    graphs,
   ]
+}
+
+impl Slabs {
+  /// Move a segment's initialized rows into owned storage before hydrating
+  /// workspace edges. The original slab windows remain untouched.
+  pub(crate) fn workspace_rows<'w>(
+    &self,
+    tabs: &'w mut SegTabs,
+  ) -> (&'w mut Vec<EntryRec>, &'w mut Vec<NameRange>) {
+    let epoch = tabs.epoch;
+    let entries = &mut tabs.entries;
+    if !entries.spilled {
+      entries.spill = self.entries.get(self.epoch, epoch, entries).to_vec();
+      entries.spilled = true;
+    }
+    let deps = &mut tabs.deps;
+    if !deps.spilled {
+      deps.spill = self.deps.get(self.epoch, epoch, deps).to_vec();
+      deps.spilled = true;
+    }
+    (&mut entries.spill, &mut deps.spill)
+  }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn graph_capacity_covers_small_and_dense_entries_without_standard_overhead() {
+    for bytes in [0, 1, 120, 255, 4_000] {
+      let normal = wanted(bytes, false);
+      let graph = wanted(bytes, true);
+      assert_eq!(&normal[7..], &[0; 4]);
+      assert_eq!(&normal[..7], &graph[..7]);
+      assert_eq!(graph[10], graph[0]);
+      assert!(graph[7..].iter().all(|&capacity| capacity >= 16));
+    }
+  }
+
+  fn resolution_capacity(entries: usize, descs: usize) -> [usize; TABLES] {
+    let mut want = [0; TABLES];
+    want[0] = entries;
+    want[1] = descs;
+    want
+  }
+
+  fn fill_entries(slabs: &mut Slabs, tabs: &mut SegTabs) {
+    let src = "one@1:\n\nother@2:\n";
+    let wins = slabs.wins_for(tabs);
+    let mut index = tabs.open(wins);
+    assert_eq!(
+      crate::scan::scan_range(src, 0, src.len(), &mut index, false),
+      crate::scan::Outcome::Reached(crate::scan::len32(src.len()))
+    );
+  }
 
   fn rec(i: u32) -> NameRange {
     NameRange {
@@ -374,9 +547,9 @@ mod tests {
   fn windows_fill_spill_and_read_back() {
     let mut slabs = Slabs::default();
     let mut segs: Vec<SegTabs> = (0..3).map(|_| SegTabs::default()).collect();
-    slabs.begin([0, 0, 6, 0, 0, 0, 0]);
+    slabs.begin([0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0]);
     for s in &mut segs {
-      slabs.place(s, [0, 0, 2, 0, 0, 0, 0]);
+      slabs.place(s, [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
     {
       let (a, rest) = slabs.wins().split_at(&segs[1]);
@@ -404,36 +577,36 @@ mod tests {
     assert_eq!(names(slabs.deps(&segs[1])), [30]);
     assert_eq!(segs[1].spills(), 0);
     // A new layout in a larger slab invalidates the old placement.
-    slabs.begin([0, 0, 100, 0, 0, 0, 0]);
+    slabs.begin([0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut fresh = SegTabs::default();
-    slabs.place(&mut fresh, [0, 0, 100, 0, 0, 0, 0]);
-    assert!(slabs.deps(&segs[0]).is_empty());
-    assert!(slabs.deps(&fresh).is_empty());
+    slabs.place(&mut fresh, [0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(slabs.deps(&segs[0]), []);
+    assert_eq!(slabs.deps(&fresh), []);
   }
 
   #[test]
   fn foreign_or_mismatched_windows_are_not_used() {
     let mut a = Slabs::default();
     let mut b = Slabs::default();
-    a.begin([0, 0, 4, 0, 0, 0, 0]);
-    b.begin([0, 0, 4, 0, 0, 0, 0]);
+    a.begin([0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+    b.begin([0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut t = SegTabs::default();
-    a.place(&mut t, [0, 0, 4, 0, 0, 0, 0]);
+    a.place(&mut t, [0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
     t.open(b.wins()).deps.push(rec(7));
     assert_eq!(t.spills(), 1);
     assert_eq!(names(a.deps(&t)), [7]);
-    a.place(&mut t, [0, 0, 4, 0, 0, 0, 0]);
+    a.place(&mut t, [0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(t.spills(), 0);
-    assert!(b.deps(&t).is_empty());
+    assert_eq!(b.deps(&t), []);
   }
 
   #[test]
   fn exhausted_or_failed_slabs_give_empty_windows() {
     let mut slabs = Slabs::default();
-    slabs.begin([0, 0, 3, 0, 0, 0, 0]);
+    slabs.begin([0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
     let (mut first, mut second) = (SegTabs::default(), SegTabs::default());
-    slabs.place(&mut first, [0, 0, 3, 0, 0, 0, 0]);
-    slabs.place(&mut second, [0, 0, 3, 0, 0, 0, 0]);
+    slabs.place(&mut first, [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+    slabs.place(&mut second, [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
     {
       let (w1, w2) = slabs.wins().split_at(&second);
       let (mut i1, mut i2) = (first.open(w1), second.open(w2));
@@ -443,13 +616,83 @@ mod tests {
     assert_eq!((first.spills(), second.spills()), (0, 1));
     assert_eq!(names(slabs.deps(&second)), [2]);
     let mut big = Slabs::default();
-    big.begin([0, 0, usize::MAX / 2, 0, 0, 0, 0]);
+    big.begin([0, 0, usize::MAX / 2, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut t = SegTabs::default();
-    big.place(&mut t, [0, 0, 10, 0, 0, 0, 0]);
+    big.place(&mut t, [0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0]);
     {
       let w = big.wins_for(&t);
       t.open(w).deps.push(rec(3));
     }
     assert_eq!(names(big.deps(&t)), [3]);
+  }
+
+  #[test]
+  fn mutable_entry_windows_share_descriptors_and_do_not_spill() {
+    let mut slabs = Slabs::default();
+    let mut tabs = [SegTabs::default(), SegTabs::default()];
+    slabs.begin(resolution_capacity(6, 6));
+    for tab in &mut tabs {
+      slabs.place(tab, resolution_capacity(3, 3));
+      fill_entries(&mut slabs, tab);
+    }
+    let (left, right) = slabs.resolution_windows().split_at(&tabs[1]);
+    let [first, second] = &mut tabs;
+    std::thread::scope(|scope| {
+      scope.spawn(|| {
+        let (entries, descs) = left.rows(first);
+        assert_eq!((entries.len(), descs.len()), (2, 2));
+        entries[0].resolution = descs[0].name;
+      });
+      let (entries, descs) = right.rows(second);
+      assert_eq!((entries.len(), descs.len()), (2, 2));
+      entries[1].resolution = descs[1].name;
+    });
+    assert_eq!(
+      slabs.entries(&tabs[0])[0].resolution,
+      slabs.descs(&tabs[0])[0].name
+    );
+    assert_eq!(
+      slabs.entries(&tabs[1])[1].resolution,
+      slabs.descs(&tabs[1])[1].name
+    );
+    assert_eq!((tabs[0].spills(), tabs[1].spills()), (0, 0));
+    slabs.entries_mut(&mut tabs[0])[1].version = Span::new(0, 1);
+    assert_eq!(slabs.entries(&tabs[0])[1].version, Span::new(0, 1));
+  }
+
+  #[test]
+  fn mutation_handles_spills_and_rejects_foreign_or_incomplete_windows() {
+    let mut slabs = Slabs::default();
+    let mut spilled = SegTabs::default();
+    slabs.begin(resolution_capacity(1, 1));
+    slabs.place(&mut spilled, resolution_capacity(1, 1));
+    fill_entries(&mut slabs, &mut spilled);
+    assert_eq!(spilled.spills(), 2);
+    let (entries, descs) = slabs.resolution_windows().rows(&mut spilled);
+    entries[1].resolution = descs[1].name;
+    assert_eq!(
+      slabs.entries(&spilled)[1].resolution,
+      slabs.descs(&spilled)[1].name
+    );
+    assert_eq!(slabs.entries_mut(&mut spilled).len(), 2);
+    assert_eq!(spilled.spills(), 2);
+
+    let mut tabs = SegTabs::default();
+    slabs.begin(resolution_capacity(3, 3));
+    slabs.place(&mut tabs, resolution_capacity(3, 3));
+    assert_eq!(slabs.entries_mut(&mut tabs), []);
+    fill_entries(&mut slabs, &mut tabs);
+    let mut foreign = Slabs::default();
+    foreign.begin(resolution_capacity(3, 3));
+    assert_eq!(foreign.entries_mut(&mut tabs), []);
+    let (entries, descs) = foreign.resolution_windows().rows(&mut tabs);
+    assert_eq!(entries, []);
+    assert_eq!(descs, []);
+    let (empty, _) = slabs.resolution_windows().split_at(&tabs);
+    assert_eq!(empty.rows(&mut tabs).0, []);
+
+    // Replacing a slab changes its epoch, invalidating prior placements.
+    slabs.begin(resolution_capacity(8, 8));
+    assert_eq!(slabs.entries_mut(&mut tabs), []);
   }
 }

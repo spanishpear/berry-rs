@@ -10,7 +10,7 @@
 //!   (ident, raw range, protocol classification, selector) and every package
 //!   field (version, resolution, resolution locator, language name, link
 //!   type, checksum, conditions, all dependency lists, all meta lists, bin
-//!   list).
+//!   list), plus embedded graph fields and compact metadata.
 //! * Key/value lists are printed with berry 0.6's map semantics (one item per
 //!   key, the last one written) sorted by key; entry and descriptor order
 //!   (which is semantic) is preserved as parsed.
@@ -18,9 +18,9 @@
 //!   unambiguous (e.g. trailing spaces or `\r` are visible).
 
 /// Version tag of the dump format; bump when the layout changes.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
-use berry::{Descriptor, Ident, Lockfile};
+use berry::{Descriptor, EntryView, Ident, Lockfile};
 use std::io::{self, Write};
 
 fn opt_str(s: Option<&str>) -> String {
@@ -57,6 +57,38 @@ pub fn last_wins_sorted<T, K: Ord + Eq>(
   v.into_iter().map(|(_, _, t)| t).collect()
 }
 
+fn write_graph(out: &mut impl Write, e: EntryView<'_>) -> io::Result<()> {
+  writeln!(
+    out,
+    "  original_descriptors: {}",
+    e.original_descriptors().len()
+  )?;
+  for (i, d) in e.original_descriptors().iter().enumerate() {
+    writeln!(out, "    original_descriptor[{i}] {}", descriptor(&d))?;
+  }
+  writeln!(
+    out,
+    "  dependency_overrides: {}",
+    e.dependency_overrides().len()
+  )?;
+  for item in e.dependency_overrides() {
+    writeln!(out, "    {} => {:?}", ident(item.ident()), item.raw_value())?;
+  }
+  writeln!(out, "  virtuals: {}", e.virtuals().len())?;
+  for virtual_instance in e.virtuals() {
+    writeln!(out, "    virtual {:?}", virtual_instance.name())?;
+    for item in virtual_instance.overrides() {
+      writeln!(
+        out,
+        "      {} => {:?}",
+        ident(item.ident()),
+        item.raw_value()
+      )?;
+    }
+  }
+  Ok(())
+}
+
 /// Write the canonical dump of `lockfile` to `out` (including its unparsed
 /// [`remaining`](Lockfile::remaining) text, so a parser that stops early is
 /// detected).
@@ -69,6 +101,12 @@ pub fn write(out: &mut impl Write, lockfile: &Lockfile<'_>) -> io::Result<()> {
     "metadata.cache_key: {:?}",
     lockfile.metadata().cache_key
   )?;
+  writeln!(
+    out,
+    "metadata.instance_graph: {:?}",
+    lockfile.instance_graph()
+  )?;
+  writeln!(out, "metadata.compact: {:?}", lockfile.compact())?;
   // berry 0.7 does not parse top-level blocks; Yarn does not write them.
   writeln!(out, "resolutions: <none>")?;
   writeln!(out, "constraints: <none>")?;
@@ -90,6 +128,7 @@ pub fn write(out: &mut impl Write, lockfile: &Lockfile<'_>) -> io::Result<()> {
     for (i, d) in e.descriptors().iter().enumerate() {
       writeln!(out, "    descriptor[{i}] {}", descriptor(&d))?;
     }
+    write_graph(out, e)?;
     writeln!(out, "  version: {}", opt_str(e.version()))?;
     writeln!(out, "  resolution: {}", opt_str(e.resolution()))?;
     match e.resolution_locator() {
@@ -142,7 +181,7 @@ pub fn write(out: &mut impl Write, lockfile: &Lockfile<'_>) -> io::Result<()> {
   Ok(())
 }
 
-/// [`write`] into a `String`.
+/// [`write()`] into a `String`.
 #[must_use]
 pub fn to_string(lockfile: &Lockfile<'_>) -> String {
   let mut buf = Vec::new();

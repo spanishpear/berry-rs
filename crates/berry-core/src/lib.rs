@@ -45,25 +45,50 @@
 //! This project is not affiliated with Yarn or the Yarn team.
 #![deny(clippy::all)]
 
+mod derive;
 mod error;
 mod file;
+mod graph;
 pub mod ident;
 mod lockfile;
+mod options;
 mod pipeline;
 mod scan;
+mod semver_range;
 mod table;
 mod utf8;
 mod view;
+mod workspace;
 
+#[doc(inline)]
 pub use error::{Error, ErrorKind};
+#[doc(inline)]
 pub use file::FileError;
+#[doc(inline)]
+pub use graph::{
+  DependencyOverride, OverrideIter, OverrideTarget, OverrideTargetKind, Overrides, VirtualId,
+  VirtualInstance, VirtualIter, Virtuals, WorkspacePath, WorkspacePathError,
+};
+#[doc(inline)]
 pub use ident::{Descriptor, Ident, Locator, Protocol, Range};
+#[doc(inline)]
 pub use lockfile::{Buffers, Entries, Lockfile, Metadata};
+#[doc(inline)]
+pub use options::{
+  CompactFeatures, CompactParseError, InstanceGraphVersion, ParseOptions, PreambleMetadata,
+  UnsupportedGraphVersion,
+};
+#[doc(inline)]
 pub use view::{
   BinIter, Bins, Dependencies, DependenciesMeta, DependencyIter, DependencyLookup, DependencyMeta,
   DependencyMetaIter, DescriptorIter, Descriptors, EntryView, LastWins, LinkType,
   PeerDependenciesMeta, PeerDependencyMeta, PeerDependencyMetaIter,
 };
+#[cfg(feature = "workspace-manifests")]
+#[doc(inline)]
+pub use workspace::{FsWorkspaceManifests, WorkspaceManifestSource};
+#[doc(inline)]
+pub use workspace::{WorkspaceEdgeSink, WorkspaceEdgeSource, WorkspaceEdgesError};
 
 use lockfile::Source;
 use pipeline::Plan;
@@ -75,13 +100,13 @@ use pipeline::Plan;
 /// any other text that is not an entry ends the parse (see
 /// [`Lockfile::remaining`]).
 pub fn parse(src: &str) -> Result<Lockfile<'_>, Error> {
-  parse_with(src, &mut Buffers::new())
+  ParseOptions::standard().parse(src)
 }
 
 /// [`parse`] reusing the storage in `buffers` (taken out of it; get it back
 /// with [`Lockfile::into_buffers`]). On error the storage stays in `buffers`.
 pub fn parse_with<'a>(src: &'a str, buffers: &mut Buffers) -> Result<Lockfile<'a>, Error> {
-  Lockfile::parse(Source::Borrowed(src), buffers, Plan::Auto)
+  ParseOptions::standard().parse_with(src, buffers)
 }
 
 /// [`parse`] for input given as bytes, e.g. a file read with `std::fs::read`.
@@ -90,15 +115,12 @@ pub fn parse_with<'a>(src: &'a str, buffers: &mut Buffers) -> Result<Lockfile<'a
 /// like the parse), then parsed. Invalid UTF-8 is
 /// [`ErrorKind::InvalidUtf8`] at the length of the longest valid prefix.
 pub fn parse_bytes(src: &[u8]) -> Result<Lockfile<'_>, Error> {
-  parse_bytes_with(src, &mut Buffers::new())
+  ParseOptions::standard().parse_bytes(src)
 }
 
 /// [`parse_bytes`] reusing the storage in `buffers` (see [`parse_with`]).
 pub fn parse_bytes_with<'a>(src: &'a [u8], buffers: &mut Buffers) -> Result<Lockfile<'a>, Error> {
-  if src.len() > scan::MAX_INPUT_LEN {
-    return Err(Error::new(ErrorKind::InputTooLarge, 0));
-  }
-  parse_with(utf8::validate(src)?, buffers)
+  ParseOptions::standard().parse_bytes_with(src, buffers)
 }
 
 /// Read (or memory-map) and parse a lockfile file.
@@ -123,7 +145,7 @@ pub fn parse_bytes_with<'a>(src: &'a [u8], buffers: &mut Buffers) -> Result<Lock
 /// running Yarn. If that cannot be guaranteed, read the file into memory
 /// yourself (`std::fs::read`) and parse that private copy with [`parse_bytes`].
 pub fn parse_file(path: impl AsRef<std::path::Path>) -> Result<Lockfile<'static>, FileError> {
-  parse_file_with(path, &mut Buffers::new())
+  ParseOptions::standard().parse_file(path)
 }
 
 /// [`parse_file`] reusing the storage in `buffers`: the span tables and, for
@@ -132,7 +154,7 @@ pub fn parse_file_with(
   path: impl AsRef<std::path::Path>,
   buffers: &mut Buffers,
 ) -> Result<Lockfile<'static>, FileError> {
-  file::parse_file_with(path.as_ref(), buffers)
+  ParseOptions::standard().parse_file_with(path, buffers)
 }
 
 /// Test hook (not part of the API): validate `src` as UTF-8 in pieces of
@@ -147,10 +169,21 @@ pub fn __validate_utf8(src: &[u8], piece: usize) -> Result<&str, Error> {
 /// be identical to [`parse`].
 #[doc(hidden)]
 pub fn __parse_chunked(src: &str, chunk_target: usize) -> Result<Lockfile<'_>, Error> {
+  __parse_chunked_with(src, chunk_target, ParseOptions::standard())
+}
+
+/// Test hook for option-aware chunk equivalence.
+#[doc(hidden)]
+pub fn __parse_chunked_with(
+  src: &str,
+  chunk_target: usize,
+  options: ParseOptions,
+) -> Result<Lockfile<'_>, Error> {
   Lockfile::parse(
     Source::Borrowed(src),
     &mut Buffers::new(),
     Plan::Target(chunk_target),
+    options,
   )
 }
 
@@ -166,5 +199,21 @@ pub fn __parse_split<'a>(
   starts: &[usize],
   buffers: &mut Buffers,
 ) -> Result<Lockfile<'a>, Error> {
-  Lockfile::parse(Source::Borrowed(src), buffers, Plan::Starts(starts))
+  __parse_split_with(src, starts, buffers, ParseOptions::standard())
+}
+
+/// Test hook for option-aware splits at arbitrary byte offsets.
+#[doc(hidden)]
+pub fn __parse_split_with<'a>(
+  src: &'a str,
+  starts: &[usize],
+  buffers: &mut Buffers,
+  options: ParseOptions,
+) -> Result<Lockfile<'a>, Error> {
+  Lockfile::parse(
+    Source::Borrowed(src),
+    buffers,
+    Plan::Starts(starts),
+    options,
+  )
 }

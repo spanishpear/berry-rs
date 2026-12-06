@@ -498,7 +498,7 @@ mod tests {
     // Out-of-range offsets never panic.
     let bad = Descriptor::from_text("ab", 1, 2);
     assert_eq!((bad.ident().as_str(), bad.range()), ("a", ""));
-    assert!(!format!("{bad:?}").is_empty());
+    assert_ne!(format!("{bad:?}"), "");
   }
 
   /// Matches berry 0.6's derived `Debug` (`range` is a `Range`, not a `&str`).

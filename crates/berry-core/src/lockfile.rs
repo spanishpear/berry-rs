@@ -2,8 +2,9 @@
 //! plus struct-of-arrays span tables) and its entry iterator.
 
 use crate::error::Error;
+use crate::options::{CompactFeatures, InstanceGraphVersion, ParseOptions};
 use crate::pipeline::{self, Segment};
-use crate::scan::Preamble;
+use crate::scan::{Preamble, Text};
 use crate::table::{SegTabs, Slabs};
 use crate::view::EntryView;
 use std::fmt;
@@ -49,6 +50,8 @@ impl Source<'_> {
 pub struct Buffers {
   pub(crate) slabs: Slabs,
   pub(crate) segs: Vec<Segment>,
+  /// Reusable storage for synthetic resolution and dependency text.
+  pub(crate) arena: String,
   /// The read buffer of [`crate::parse_file_with`] (small files).
   pub(crate) text: Vec<u8>,
 }
@@ -63,8 +66,10 @@ impl Buffers {
   pub(crate) fn clear(&mut self) {
     for s in &mut self.segs {
       s.tabs.clear();
+      s.arena.clear();
     }
     self.text.clear();
+    self.arena.clear();
   }
 }
 
@@ -114,12 +119,14 @@ pub struct Metadata<'l> {
 /// whitespace), and a strict caller checks that it is empty.
 pub struct Lockfile<'a> {
   src: Source<'a>,
+  /// Derived text, in a distinct offset space after the source.
+  pub(crate) arena: String,
   pre: Preamble,
   /// The table buffers `segs` have their windows in.
-  slabs: Slabs,
+  pub(crate) slabs: Slabs,
   /// `segs[..used]` hold the entries, in order; the rest are spare storage.
-  segs: Vec<Segment>,
-  used: usize,
+  pub(crate) segs: Vec<Segment>,
+  pub(crate) used: usize,
   len: usize,
   entries_end: u32,
   rest_offset: u32,
@@ -130,8 +137,9 @@ impl<'a> Lockfile<'a> {
     src: Source<'a>,
     buffers: &mut Buffers,
     plan: pipeline::Plan<'_>,
+    options: ParseOptions,
   ) -> Result<Self, Error> {
-    Self::parse_source(src, buffers, plan).map_err(|(e, src)| {
+    Self::parse_source(src, buffers, plan, options).map_err(|(e, src)| {
       if let Source::Owned(s) = src {
         buffers.text = s.into_bytes();
         buffers.text.clear();
@@ -145,23 +153,60 @@ impl<'a> Lockfile<'a> {
     src: Source<'a>,
     buffers: &mut Buffers,
     plan: pipeline::Plan<'_>,
+    options: ParseOptions,
   ) -> Result<Self, (Error, Source<'a>)> {
-    match pipeline::run(src.as_str(), &mut buffers.slabs, &mut buffers.segs, plan) {
-      Ok(run) => Ok(Self {
-        src,
-        pre: run.pre,
-        slabs: std::mem::take(&mut buffers.slabs),
-        segs: std::mem::take(&mut buffers.segs),
-        used: run.used,
-        len: run.len,
-        entries_end: run.entries_end,
-        rest_offset: run.rest_offset,
-      }),
+    match pipeline::run(
+      src.as_str(),
+      &mut buffers.slabs,
+      &mut buffers.segs,
+      plan,
+      options,
+    ) {
+      Ok(run) => {
+        let mut lockfile = Self {
+          src,
+          arena: std::mem::take(&mut buffers.arena),
+          pre: run.pre,
+          slabs: std::mem::take(&mut buffers.slabs),
+          segs: std::mem::take(&mut buffers.segs),
+          used: run.used,
+          len: run.len,
+          entries_end: run.entries_end,
+          rest_offset: run.rest_offset,
+        };
+        lockfile.arena.clear();
+        if let Err(error) = lockfile.derive_resolutions() {
+          let Self {
+            src,
+            arena,
+            slabs,
+            segs,
+            ..
+          } = lockfile;
+          buffers.arena = arena;
+          buffers.slabs = slabs;
+          buffers.segs = segs;
+          buffers.clear();
+          return Err((error, src));
+        }
+        Ok(lockfile)
+      }
       Err(e) => {
         buffers.clear();
         Err((e, src))
       }
     }
+  }
+
+  /// Restore resolutions requested by the compact metadata flags.
+  pub(crate) fn derive_resolutions(&mut self) -> Result<(), Error> {
+    crate::derive::resolutions(
+      self.src.as_str(),
+      self.pre.compact,
+      &mut self.slabs,
+      &mut self.segs[..self.used],
+      &mut self.arena,
+    )
   }
 
   /// Give back the (cleared) storage for the next [`crate::parse_with`].
@@ -174,6 +219,7 @@ impl<'a> Lockfile<'a> {
     let mut b = Buffers {
       slabs: self.slabs,
       segs: self.segs,
+      arena: self.arena,
       text,
     };
     b.clear();
@@ -192,9 +238,32 @@ impl<'a> Lockfile<'a> {
   pub fn metadata(&self) -> Metadata<'_> {
     let src = self.source();
     Metadata {
-      version: self.pre.version.get(src),
-      cache_key: self.pre.cache_key.get(src),
+      version: self.pre.version.get_src(src),
+      cache_key: self.pre.cache_key.get_src(src),
     }
+  }
+
+  /// Embedded instance-graph schema version when explicitly declared.
+  #[must_use]
+  pub const fn instance_graph(&self) -> Option<InstanceGraphVersion> {
+    self.pre.instance_graph
+  }
+
+  /// Whether this lockfile declares an embedded instance graph.
+  #[must_use]
+  pub const fn has_instance_graph(&self) -> bool {
+    self.pre.instance_graph.is_some()
+  }
+
+  /// Compact features declared in the metadata header.
+  #[must_use]
+  pub const fn compact(&self) -> CompactFeatures {
+    self.pre.compact
+  }
+
+  #[inline]
+  pub(crate) fn text(&self) -> Text<'_> {
+    Text::new(self.source(), &self.arena)
   }
 
   /// Number of entries.
@@ -221,7 +290,7 @@ impl<'a> Lockfile<'a> {
   #[must_use]
   pub fn entries(&self) -> Entries<'_> {
     Entries {
-      src: self.source(),
+      text: self.text(),
       slabs: &self.slabs,
       segs: self.segs[..self.used].iter(),
       front: None,
@@ -244,7 +313,7 @@ impl<'a> Lockfile<'a> {
       .checked_sub(1)?;
     let seg = &segs[s];
     let rec = self.slabs.entries(&seg.tabs).get(i - seg.base as usize)?;
-    Some(EntryView::new(self.source(), &self.slabs, &seg.tabs, rec))
+    Some(EntryView::new(self.text(), &self.slabs, &seg.tabs, rec))
   }
 
   /// Number of span tables that outgrew the window reserved for them and
@@ -304,7 +373,7 @@ type Run<'l> = (&'l SegTabs, std::slice::Iter<'l, crate::scan::EntryRec>);
 /// Iterator over the entries of a [`Lockfile`], in file order.
 #[derive(Clone)]
 pub struct Entries<'l> {
-  src: &'l str,
+  text: Text<'l>,
   slabs: &'l Slabs,
   /// Segments not yet entered from either end.
   segs: std::slice::Iter<'l, Segment>,
@@ -322,7 +391,7 @@ impl<'l> Iterator for Entries<'l> {
       if let Some((ix, it)) = &mut self.front {
         if let Some(rec) = it.next() {
           self.remaining -= 1;
-          return Some(EntryView::new(self.src, self.slabs, ix, rec));
+          return Some(EntryView::new(self.text, self.slabs, ix, rec));
         }
         self.front = None;
       }
@@ -332,7 +401,7 @@ impl<'l> Iterator for Entries<'l> {
         let (ix, it) = self.back.as_mut()?;
         let rec = it.next()?;
         self.remaining -= 1;
-        return Some(EntryView::new(self.src, self.slabs, ix, rec));
+        return Some(EntryView::new(self.text, self.slabs, ix, rec));
       }
     }
   }
@@ -349,7 +418,7 @@ impl DoubleEndedIterator for Entries<'_> {
       if let Some((ix, it)) = &mut self.back {
         if let Some(rec) = it.next_back() {
           self.remaining -= 1;
-          return Some(EntryView::new(self.src, self.slabs, ix, rec));
+          return Some(EntryView::new(self.text, self.slabs, ix, rec));
         }
         self.back = None;
       }
@@ -359,7 +428,7 @@ impl DoubleEndedIterator for Entries<'_> {
         let (ix, it) = self.front.as_mut()?;
         let rec = it.next_back()?;
         self.remaining -= 1;
-        return Some(EntryView::new(self.src, self.slabs, ix, rec));
+        return Some(EntryView::new(self.text, self.slabs, ix, rec));
       }
     }
   }
@@ -440,8 +509,8 @@ mod tests {
     let lf = crate::parse_with(&good, &mut buffers).unwrap();
     assert_eq!(lf.len(), 1);
     assert!(lf.entry(1).is_none());
-    assert!(!format!("{lf:?}").is_empty());
-    assert!(!format!("{buffers:?}").is_empty());
+    assert_ne!(format!("{lf:?}"), "");
+    assert_ne!(format!("{buffers:?}"), "");
   }
 
   #[test]

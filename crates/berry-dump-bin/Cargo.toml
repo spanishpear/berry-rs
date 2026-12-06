@@ -12,3 +12,6 @@ publish = false
 berry      = { workspace = true }
 berry-test = { workspace = true }
 clap       = { workspace = true }
+
+[lints]
+workspace = true

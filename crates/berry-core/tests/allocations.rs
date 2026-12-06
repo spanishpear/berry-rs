@@ -9,6 +9,8 @@
 
 use berry::Buffers;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 struct Counting;
@@ -110,10 +112,7 @@ fn parallel_parse_allocations(src: &str) {
   let ((allocs, reallocs), lockfile) = count(|| berry::parse(src).unwrap());
   assert_eq!(lockfile.__segments(), k);
   assert_eq!(lockfile.__spills(), 0, "no chunk outgrew its windows");
-  assert!(
-    allocs <= 1 + 7,
-    "fresh parallel parse: {allocs} allocations for {k} chunks"
-  );
+  assert_eq!(allocs, 8, "fresh parallel parse: {k} chunks");
   assert_eq!(reallocs, 0, "fresh parallel parse: {k} chunks");
   drop(lockfile);
 
@@ -122,6 +121,116 @@ fn parallel_parse_allocations(src: &str) {
   let ((allocs, reallocs), lockfile) = count(|| berry::parse_with(src, &mut buffers).unwrap());
   assert_eq!((allocs, reallocs), (0, 0), "recycled parallel parse");
   drop(lockfile);
+}
+
+fn compact_source(entries: usize) -> String {
+  let mut src = HEAD.replace(
+    "  cacheKey: 10\n\n",
+    "  cacheKey: 10\n  instanceGraph: 1\n  compactLockfile: workspaceResolutions, npmResolutions\n\n",
+  );
+  let checksum = "a".repeat(256);
+  for i in 0..entries {
+    if i % 2 == 0 {
+      writeln!(
+        src,
+        "\"@scope/app{i}@workspace:^, @scope/app{i}@workspace:packages/app{i}\":\n  checksum: {checksum}\n"
+      ).unwrap();
+    } else {
+      writeln!(
+        src,
+        "\"@scope/pkg{i}@npm:^1\":\n  version: 1.2.3\n  checksum: {checksum}\n"
+      )
+      .unwrap();
+    }
+  }
+  src
+}
+
+/// Count both sequential and parallel derivation after warming all arenas.
+fn compact_parse_allocations() {
+  let small = compact_source(40);
+  let large = compact_source(10_000);
+  assert!(large.len() > berry::__PARALLEL_MIN);
+  let options = berry::ParseOptions::extended();
+
+  // An all-workspace compact input needs no synthetic string storage,
+  // including on its first parse.
+  let workspace = compact_source(1);
+  let ((allocs, reallocs), lockfile) = count(|| options.parse(&workspace).unwrap());
+  assert_eq!(
+    (allocs, reallocs),
+    (12, 0),
+    "fresh zero-copy workspace derivation"
+  );
+  assert_eq!(lockfile.__spills(), 0);
+  drop(lockfile);
+
+  for threads in [1, 4, 8] {
+    let pool = rayon::ThreadPoolBuilder::new()
+      .num_threads(threads)
+      .build()
+      .unwrap();
+    pool.broadcast(|_| {});
+    pool.install(|| {
+      let mut buffers = Buffers::new();
+      buffers = options
+        .parse_with(&large, &mut buffers)
+        .unwrap()
+        .into_buffers();
+      for src in [&large, &small, &large] {
+        let ((allocs, reallocs), lockfile) =
+          count(|| options.parse_with(src, &mut buffers).unwrap());
+        assert_eq!(
+          (allocs, reallocs),
+          (0, 0),
+          "recycled compact parse on {threads} threads"
+        );
+        assert_eq!(lockfile.__spills(), 0, "compact parse on {threads} threads");
+        assert_eq!(lockfile.source().as_ptr(), src.as_ptr());
+        assert_eq!(lockfile.source().len(), src.len());
+        assert_eq!(lockfile.remaining(), "");
+        assert_eq!(
+          lockfile.entry(0).unwrap().resolution(),
+          Some("@scope/app0@workspace:packages/app0")
+        );
+        assert_eq!(
+          lockfile.entry(1).unwrap().resolution(),
+          Some("@scope/pkg1@npm:1.2.3")
+        );
+        for (i, entry) in lockfile.entries().enumerate() {
+          let expected = if i % 2 == 0 {
+            format!("@scope/app{i}@workspace:packages/app{i}")
+          } else {
+            format!("@scope/pkg{i}@npm:1.2.3")
+          };
+          assert_eq!(entry.resolution(), Some(expected.as_str()));
+        }
+        if src.len() > berry::__PARALLEL_MIN {
+          assert_eq!(lockfile.__segments() > 1, threads > 1);
+        }
+        buffers = lockfile.into_buffers();
+      }
+    });
+  }
+}
+
+fn workspace_hydration_allocation_scaling() {
+  let src = HEAD.replace(
+    "  cacheKey: 10\n\n",
+    "  cacheKey: 10\n  instanceGraph: 1\n  compactLockfile: workspaceEdges\n\n",
+  ) + "\"app@workspace:packages/app\":\n  resolution: \"app@workspace:packages/app\"\n";
+  let rows: Vec<_> = (0..1000)
+    .map(|index| (format!("dep{index}"), "workspace:^"))
+    .collect();
+  let provider = BTreeMap::from([("packages/app", rows)]);
+  let lockfile = berry::ParseOptions::extended().parse(&src).unwrap();
+  let ((allocs, reallocs), hydrated) =
+    count(|| lockfile.with_workspace_edges_using(&provider).unwrap());
+  assert_eq!(hydrated.entry(0).unwrap().dependencies().len(), 1000);
+  assert!(
+    allocs + reallocs < 80,
+    "hydrating 1000 edges allocated {allocs} times and reallocated {reallocs} times"
+  );
 }
 
 #[test]
@@ -143,10 +252,7 @@ fn allocation_counts() {
     // A fresh parse: the segment list and the seven table buffers, none of
     // which grows.
     let ((allocs, reallocs), lockfile) = count(|| berry::parse(&src).unwrap());
-    assert!(
-      allocs <= 1 + 7,
-      "{name}: fresh parse made {allocs} allocations"
-    );
+    assert_eq!(allocs, 8, "{name}: fresh parse");
     assert_eq!(reallocs, 0, "{name}: fresh parse reallocated");
     drop(lockfile);
   }
@@ -154,5 +260,46 @@ fn allocation_counts() {
   parallel_parse_allocations(&large(&fixtures()));
   let small = format!("{HEAD}\"a@npm:1\":\n  version: 1\n");
   let ((allocs, _), _) = count(|| berry::parse(&small).unwrap());
-  assert!(allocs <= 1 + 7, "small parse: {allocs} allocations");
+  assert_eq!(allocs, 8, "small parse");
+
+  let graph = format!(
+    "{}{}",
+    HEAD.replace(
+      "  cacheKey: 10\n\n",
+      "  cacheKey: 10\n  instanceGraph: 1\n\n"
+    ),
+    "\"app@workspace:packages/app\":\n  originalDescriptors:\n    - \"app@workspace:packages/app\"\n  dependencyOverrides:\n    dep: \"virtual:peer-one\"\n  virtuals:\n    peer-one:\n      dep: \"dep@npm:1.0.0\"\n"
+  );
+  assert!(graph.len() - graph.find("\"app@workspace").unwrap() < 256);
+  let options = berry::ParseOptions::extended();
+  let lockfile = options.parse(&graph).unwrap();
+  assert_eq!(lockfile.__spills(), 0);
+  drop(lockfile);
+  let ((allocs, reallocs), lockfile) = count(|| options.parse(&graph).unwrap());
+  assert_eq!((allocs, reallocs), (12, 0), "fresh graph parse");
+  assert_eq!(lockfile.__spills(), 0);
+  drop(lockfile);
+  let mut buffers = Buffers::new();
+  buffers = options
+    .parse_with(&graph, &mut buffers)
+    .unwrap()
+    .into_buffers();
+  let ((allocs, reallocs), lockfile) = count(|| options.parse_with(&graph, &mut buffers).unwrap());
+  assert_eq!((allocs, reallocs), (0, 0), "recycled graph parse");
+  assert_eq!(lockfile.__spills(), 0);
+
+  let mut dense = HEAD.replace("  cacheKey: 10\n", "  cacheKey: 10\n  instanceGraph: 1\n");
+  for i in 0..20 {
+    writeln!(
+      dense,
+      "app{i}@npm:1:\n  originalDescriptors:\n    - app{i}@npm:^1\n  virtuals:\n    peer{i}: {{}}\n"
+    )
+    .unwrap();
+  }
+  let lf = options.parse(&dense).unwrap();
+  assert_eq!(lf.len(), 20);
+  assert_eq!(lf.__spills(), 0, "one graph row per compact entry");
+
+  compact_parse_allocations();
+  workspace_hydration_allocation_scaling();
 }

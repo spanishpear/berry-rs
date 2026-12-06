@@ -7,6 +7,7 @@
 
 use crate::error::{Error, ErrorKind};
 use crate::lockfile::{Buffers, Lockfile, Source};
+use crate::options::ParseOptions;
 use crate::pipeline::{Plan, auto_chunks};
 use crate::scan::MAX_INPUT_LEN;
 use crate::utf8;
@@ -131,7 +132,11 @@ impl std::error::Error for FileError {
 }
 
 /// Read or map `path`, validate and parse it (see [`crate::parse_file`]).
-pub fn parse_file_with(path: &Path, buffers: &mut Buffers) -> Result<Lockfile<'static>, FileError> {
+pub fn parse_file_with(
+  path: &Path,
+  buffers: &mut Buffers,
+  options: ParseOptions,
+) -> Result<Lockfile<'static>, FileError> {
   let mut file = File::open(path).map_err(|e| FileError::io(path, e))?;
   let meta = file.metadata().map_err(|e| FileError::io(path, e))?;
   let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
@@ -142,7 +147,7 @@ pub fn parse_file_with(path: &Path, buffers: &mut Buffers) -> Result<Lockfile<'s
     && len >= MAP_MIN
     && let Some(mapped) = map_file(&file, path)?
   {
-    return Lockfile::parse_source(Source::Mapped(mapped), buffers, Plan::Auto)
+    return Lockfile::parse_source(Source::Mapped(mapped), buffers, Plan::Auto, options)
       .map_err(|(e, text)| FileError::parse(path, e, text.as_str()));
   }
   read_file(
@@ -150,6 +155,7 @@ pub fn parse_file_with(path: &Path, buffers: &mut Buffers) -> Result<Lockfile<'s
     path,
     buffers,
     if meta.is_file() { len } else { 0 },
+    options,
   )
 }
 
@@ -244,6 +250,7 @@ fn read_file(
   path: &Path,
   buffers: &mut Buffers,
   size_hint: usize,
+  options: ParseOptions,
 ) -> Result<Lockfile<'static>, FileError> {
   let mut text = std::mem::take(&mut buffers.text);
   text.clear();
@@ -255,7 +262,7 @@ fn read_file(
   }
   // SAFETY: `read_text` validated every byte of `text` as UTF-8.
   let text = unsafe { String::from_utf8_unchecked(text) };
-  Lockfile::parse_source(Source::Owned(text), buffers, Plan::Auto).map_err(|(e, text)| {
+  Lockfile::parse_source(Source::Owned(text), buffers, Plan::Auto, options).map_err(|(e, text)| {
     let err = FileError::parse(path, e, text.as_str());
     if let Source::Owned(text) = text {
       buffers.text = text.into_bytes();

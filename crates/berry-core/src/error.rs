@@ -31,6 +31,17 @@ pub enum ErrorKind {
   /// The input given as bytes is not UTF-8. The offset is the length of the
   /// longest valid prefix (`std::str::Utf8Error::valid_up_to`).
   InvalidUtf8,
+  /// An unrecognized extension key in strict `__metadata` parsing. The
+  /// offset points at the key.
+  UnknownMetadata,
+  /// `instanceGraph` names an unsupported schema version.
+  UnsupportedInstanceGraph,
+  /// `compactLockfile` contains an unknown, duplicate, or disallowed flag.
+  UnknownCompactOption,
+  /// `compactLockfile` requires `instanceGraph: 1`.
+  CompactWithoutInstanceGraph,
+  /// A compact entry lacks the information required to derive its resolution.
+  UnderivableResolution,
 }
 
 impl ErrorKind {
@@ -44,6 +55,11 @@ impl ErrorKind {
       Self::InvalidMetadata => "missing or invalid __metadata block",
       Self::InputTooLarge => "input too large (u32::MAX bytes or more)",
       Self::InvalidUtf8 => "invalid UTF-8",
+      Self::UnknownMetadata => "unknown __metadata key",
+      Self::UnsupportedInstanceGraph => "unsupported instance graph version",
+      Self::UnknownCompactOption => "unknown compact lockfile option",
+      Self::CompactWithoutInstanceGraph => "compact lockfile requires instance graph",
+      Self::UnderivableResolution => "unable to derive compact package resolution",
     }
   }
 }
@@ -103,7 +119,7 @@ impl Error {
   }
 
   /// The message of [`describe`](Self::describe) without the location: the
-  /// kind, plus the offending key (`UnknownProperty`) or value
+  /// kind, plus the offending key (`UnknownProperty` or `UnknownMetadata`) or value
   /// (`InvalidLinkType`) read from `src`, e.g.
   /// ``unknown package property `someKey` ``.
   #[cold]
@@ -123,7 +139,9 @@ impl Error {
         });
         format!("{} (found {value:?})", self.kind.as_str())
       }
-      ErrorKind::UnknownProperty => format!("{} `{token}`", self.kind.as_str()),
+      ErrorKind::UnknownProperty | ErrorKind::UnknownMetadata => {
+        format!("{} `{token}`", self.kind.as_str())
+      }
       _ => self.kind.as_str().to_owned(),
     }
   }
@@ -179,6 +197,13 @@ mod tests {
     assert_eq!(
       e.detail(src),
       "invalid linkType (expected `hard` or `soft`) (found \"HARD\")"
+    );
+    let src = "__metadata:\n  customKey:\n    nested: 1\n";
+    let e = Error::new(ErrorKind::UnknownMetadata, src.find("customKey").unwrap());
+    assert_eq!(e.detail(src), "unknown __metadata key `customKey`");
+    assert_eq!(
+      e.describe(src),
+      "unknown __metadata key `customKey` at line 2, column 3"
     );
     assert_eq!(
       Error::new(ErrorKind::InvalidHeader, 0).detail(src),

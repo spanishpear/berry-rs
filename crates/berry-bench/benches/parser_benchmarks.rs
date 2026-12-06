@@ -1,5 +1,5 @@
 use berry_test::load_fixture;
-use criterion::{Criterion, SamplingMode, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, SamplingMode, criterion_group, criterion_main};
 use memory_stats::memory_stats;
 use std::fs;
 use std::hint::black_box;
@@ -159,7 +159,7 @@ fn benchmark_memory_usage(c: &mut Criterion) {
   for fixture_name in fixtures {
     let fixture = load_fixture(fixture_name);
 
-    group.bench_function(format!("memory_{}", fixture_name.replace(".", "_")), |b| {
+    group.bench_function(format!("memory_{}", fixture_name.replace('.', "_")), |b| {
       b.iter_custom(|iters| {
         let mut total_duration = std::time::Duration::ZERO;
 
@@ -332,7 +332,7 @@ fn benchmark_all_fixtures(c: &mut Criterion) {
       let entry = entry.ok()?;
       let path = entry.path();
       if path.extension()?.to_str()? == "lock" {
-        path.file_name()?.to_str().map(|s| s.to_string())
+        path.file_name()?.to_str().map(ToString::to_string)
       } else {
         None
       }
@@ -343,7 +343,7 @@ fn benchmark_all_fixtures(c: &mut Criterion) {
 
   for fixture_name in fixtures {
     let fixture = load_fixture(&fixture_name);
-    let label = fixture_name.replace(['.', '-'], "_").to_string();
+    let label = fixture_name.replace(['.', '-'], "_");
     group.bench_function(label, |b| {
       b.iter(|| {
         let result = berry::parse(black_box(&fixture));
@@ -405,13 +405,22 @@ fn benchmark_large_lockfile(c: &mut Criterion) {
   // Steady state for a caller that parses repeatedly: buffers are recycled.
   group.bench_function(format!("{label}/parse_reuse"), |b| {
     let mut buffers = berry::Buffers::new();
-    b.iter(|| {
-      let lockfile = berry::parse_with(black_box(&text), &mut buffers).expect("parse");
-      assert!(
-        lockfile.remaining().trim().is_empty(),
-        "lockfile must parse fully"
-      );
-      buffers = lockfile.into_buffers();
+    buffers = berry::parse_with(&text, &mut buffers)
+      .expect("warmup parse")
+      .into_buffers();
+    b.iter_custom(|iters| {
+      let mut total = Duration::ZERO;
+      for _ in 0..iters {
+        let start = Instant::now();
+        let lockfile = berry::parse_with(black_box(&text), &mut buffers).expect("parse");
+        assert!(
+          lockfile.remaining().trim().is_empty(),
+          "lockfile must parse fully"
+        );
+        total += start.elapsed();
+        buffers = lockfile.into_buffers();
+      }
+      total
     });
   });
 
@@ -430,8 +439,96 @@ fn benchmark_large_lockfile(c: &mut Criterion) {
   group.finish();
 }
 
+/// Compare equivalent generated workloads without requiring checked-in fixtures.
+#[expect(
+  clippy::significant_drop_tightening,
+  reason = "Each Criterion group is consumed by finish()."
+)]
+fn benchmark_generated_formats(c: &mut Criterion) {
+  use berry_bench::synth::{
+    Format, Profile, Target, generate_compact_sparse_with_edges, generate_with_format,
+  };
+
+  const ENTRIES: usize = 27_000;
+  const SEED: u64 = 0x00BE_FF11;
+  let profile = Profile::default();
+  let (standard, _) =
+    generate_with_format(SEED, Target::Entries(ENTRIES), &profile, Format::Standard);
+  let (compact, _, edges) =
+    generate_compact_sparse_with_edges(SEED, Target::Entries(ENTRIES), &profile);
+  let mut parse_group = c.benchmark_group("generated_format_parse");
+  parse_group
+    .sample_size(20)
+    .measurement_time(Duration::from_secs(8))
+    .warm_up_time(Duration::from_secs(1))
+    .noise_threshold(NOISE_THRESHOLD);
+  for (format, text, options) in [
+    ("standard", &standard, berry::ParseOptions::standard()),
+    ("compact_sparse", &compact, berry::ParseOptions::extended()),
+  ] {
+    parse_group.throughput(criterion::Throughput::Bytes(text.len() as u64));
+    parse_group.bench_function(format!("{format}/fresh"), |b| {
+      b.iter_with_large_drop(|| {
+        let lockfile = options.parse(black_box(text)).expect("parse");
+        assert_eq!(lockfile.remaining(), "");
+        assert_eq!(lockfile.len(), ENTRIES);
+        lockfile
+      });
+    });
+    parse_group.bench_function(format!("{format}/reuse"), |b| {
+      let mut buffers = berry::Buffers::new();
+      buffers = options
+        .parse_with(text, &mut buffers)
+        .expect("warmup parse")
+        .into_buffers();
+      b.iter_custom(|iters| {
+        let mut total = Duration::ZERO;
+        for _ in 0..iters {
+          let start = Instant::now();
+          let lockfile = options
+            .parse_with(black_box(text), &mut buffers)
+            .expect("parse");
+          assert_eq!(lockfile.remaining(), "");
+          assert_eq!(lockfile.__spills(), 0);
+          total += start.elapsed();
+          buffers = lockfile.into_buffers();
+        }
+        total
+      });
+    });
+  }
+  parse_group.finish();
+
+  let omitted = edges.values().map(Vec::len).sum::<usize>();
+  assert!(omitted > 0, "compact fixture must omit workspace edges");
+  let mut hydration_group = c.benchmark_group("generated_workspace_hydration");
+  hydration_group
+    .sample_size(20)
+    .measurement_time(Duration::from_secs(8))
+    .warm_up_time(Duration::from_secs(1))
+    .throughput(criterion::Throughput::Elements(omitted as u64));
+  hydration_group.bench_function("compact_sparse/edges", |b| {
+    b.iter_batched(
+      || {
+        berry::ParseOptions::extended()
+          .parse(&compact)
+          .expect("parse compact fixture")
+      },
+      |lockfile| {
+        let hydrated = lockfile
+          .with_workspace_edges_using(black_box(&edges))
+          .expect("hydrate workspace edges");
+        black_box(hydrated)
+      },
+      BatchSize::LargeInput,
+    );
+  });
+  hydration_group.finish();
+}
+
 criterion_group!(
   benches,
+  benchmark_generated_formats,
   benchmark_large_lockfile,
   benchmark_fixtures,
   benchmark_parsing_speed_vs_size,
