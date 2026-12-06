@@ -30,7 +30,10 @@ impl<'l> Text<'l> {
       self.src.get(start..end).unwrap_or("")
     } else {
       let base = self.src.len() + 1;
-      self.arena.get(start - base..end - base).unwrap_or("")
+      end
+        .checked_sub(base)
+        .and_then(|end| self.arena.get(start - base..end))
+        .unwrap_or("")
     }
   }
 }
@@ -68,7 +71,6 @@ impl Span {
   }
 
   #[inline]
-  #[allow(dead_code)] // Used by optional resolution derivation.
   pub fn opt_src(self, src: &str) -> Option<&str> {
     (self != Self::NONE).then(|| self.get_src(src))
   }
@@ -841,6 +843,14 @@ mod tests {
       assert_eq!(lf.len(), 0, "{block:?}");
       assert_eq!(lf.remaining(), &src[head.len()..], "{block:?}");
     }
+  }
+
+  #[test]
+  fn synthetic_text_inverted_ranges_are_empty() {
+    let text = Text::new("source", "synthetic");
+    let base = text.src.len() + 1;
+    assert_eq!(text.slice(base + 3, base - 1), "");
+    assert_eq!(text.slice(base + 3, base + 5), "th");
   }
 
   /// Every prefix and every one-byte deletion parses or fails without a panic.

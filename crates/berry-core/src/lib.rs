@@ -45,6 +45,7 @@
 //! This project is not affiliated with Yarn or the Yarn team.
 #![deny(clippy::all)]
 
+mod derive;
 mod error;
 mod file;
 mod graph;
@@ -53,6 +54,7 @@ mod lockfile;
 mod options;
 mod pipeline;
 mod scan;
+mod semver_range;
 mod table;
 mod utf8;
 mod view;

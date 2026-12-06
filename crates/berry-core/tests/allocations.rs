@@ -122,6 +122,97 @@ fn parallel_parse_allocations(src: &str) {
   drop(lockfile);
 }
 
+fn compact_source(entries: usize) -> String {
+  let mut src = HEAD.replace(
+    "  cacheKey: 10\n\n",
+    "  cacheKey: 10\n  instanceGraph: 1\n  compactLockfile: workspaceResolutions, npmResolutions\n\n",
+  );
+  let checksum = "a".repeat(256);
+  for i in 0..entries {
+    if i % 2 == 0 {
+      writeln!(
+        src,
+        "\"@scope/app{i}@workspace:^, @scope/app{i}@workspace:packages/app{i}\":\n  checksum: {checksum}\n"
+      ).unwrap();
+    } else {
+      writeln!(
+        src,
+        "\"@scope/pkg{i}@npm:^1\":\n  version: 1.2.3\n  checksum: {checksum}\n"
+      )
+      .unwrap();
+    }
+  }
+  src
+}
+
+/// Count both sequential and parallel derivation after warming all arenas.
+fn compact_parse_allocations() {
+  let small = compact_source(40);
+  let large = compact_source(10_000);
+  assert!(large.len() > berry::__PARALLEL_MIN);
+  let options = berry::ParseOptions::extended();
+
+  // An all-workspace compact input needs no synthetic string storage,
+  // including on its first parse.
+  let workspace = compact_source(1);
+  let ((allocs, reallocs), lockfile) = count(|| options.parse(&workspace).unwrap());
+  assert_eq!(
+    (allocs, reallocs),
+    (12, 0),
+    "fresh zero-copy workspace derivation"
+  );
+  assert_eq!(lockfile.__spills(), 0);
+  drop(lockfile);
+
+  for threads in [1, 4, 8] {
+    let pool = rayon::ThreadPoolBuilder::new()
+      .num_threads(threads)
+      .build()
+      .unwrap();
+    pool.broadcast(|_| {});
+    pool.install(|| {
+      let mut buffers = Buffers::new();
+      buffers = options
+        .parse_with(&large, &mut buffers)
+        .unwrap()
+        .into_buffers();
+      for src in [&large, &small, &large] {
+        let ((allocs, reallocs), lockfile) =
+          count(|| options.parse_with(src, &mut buffers).unwrap());
+        assert_eq!(
+          (allocs, reallocs),
+          (0, 0),
+          "recycled compact parse on {threads} threads"
+        );
+        assert_eq!(lockfile.__spills(), 0, "compact parse on {threads} threads");
+        assert_eq!(lockfile.source().as_ptr(), src.as_ptr());
+        assert_eq!(lockfile.source().len(), src.len());
+        assert_eq!(lockfile.remaining(), "");
+        assert_eq!(
+          lockfile.entry(0).unwrap().resolution(),
+          Some("@scope/app0@workspace:packages/app0")
+        );
+        assert_eq!(
+          lockfile.entry(1).unwrap().resolution(),
+          Some("@scope/pkg1@npm:1.2.3")
+        );
+        for (i, entry) in lockfile.entries().enumerate() {
+          let expected = if i % 2 == 0 {
+            format!("@scope/app{i}@workspace:packages/app{i}")
+          } else {
+            format!("@scope/pkg{i}@npm:1.2.3")
+          };
+          assert_eq!(entry.resolution(), Some(expected.as_str()));
+        }
+        if src.len() > berry::__PARALLEL_MIN {
+          assert_eq!(lockfile.__segments() > 1, threads > 1);
+        }
+        buffers = lockfile.into_buffers();
+      }
+    });
+  }
+}
+
 #[test]
 fn allocation_counts() {
   let mut buffers = Buffers::new();
@@ -188,4 +279,5 @@ fn allocation_counts() {
   let lf = options.parse(&dense).unwrap();
   assert_eq!(lf.len(), 20);
   assert_eq!(lf.__spills(), 0, "one graph row per compact entry");
+  compact_parse_allocations();
 }

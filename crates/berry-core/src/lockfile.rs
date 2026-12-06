@@ -198,14 +198,15 @@ impl<'a> Lockfile<'a> {
     }
   }
 
-  /// Extension point for optional compact resolution derivation.
-  #[allow(
-    clippy::unused_self,
-    clippy::unnecessary_wraps,
-    clippy::needless_pass_by_ref_mut
-  )]
+  /// Restore resolutions requested by the compact metadata flags.
   pub(crate) fn derive_resolutions(&mut self) -> Result<(), Error> {
-    Ok(())
+    crate::derive::resolutions(
+      self.src.as_str(),
+      self.pre.compact,
+      &mut self.slabs,
+      &mut self.segs[..self.used],
+      &mut self.arena,
+    )
   }
 
   /// Give back the (cleared) storage for the next [`crate::parse_with`].
