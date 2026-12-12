@@ -1,7 +1,8 @@
 name: Dependabot automerge
 
 on:
-  pull_request_target:
+  # The built-in merge token comes from main, never from a PR-controlled workflow.
+  pull_request_target: # zizmor: ignore[dangerous-triggers] No PR checkout, artifacts, caches, or PR code in either job; the write job runs only a guarded GitHub API merge.
     branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
 
@@ -12,8 +13,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  automerge:
+  verify:
     if: >-
+      github.repository == 'spanishpear/berry-rs' &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       !github.event.pull_request.draft
@@ -21,19 +23,21 @@ jobs:
     timeout-minutes: 22
     permissions:
       actions: read
-      contents: write
-      pull-requests: write
+      contents: read
+      pull-requests: read
+    outputs:
+      eligible: ${{ steps.checks.outputs.eligible }}
     steps:
-      # This privileged job never checks out or runs code from the PR.
       - name: Verify Dependabot metadata
         id: metadata
         uses: dependabot/fetch-metadata@d7267f607e9d3fb96fc2fbe83e0af444713e90b7
-        with:
-          github-token: ${{ github.token }}
-      - name: Wait for CI and merge the tested revision
+      - name: Verify files and wait for the checks on this PR
+        id: checks
         if: >-
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-minor'
+          (steps.metadata.outputs.package-ecosystem == 'npm_and_yarn' ||
+           steps.metadata.outputs.package-ecosystem == 'cargo') &&
+          (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+           steps.metadata.outputs.update-type == 'version-update:semver-minor')
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -42,27 +46,50 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Updates to the workflows that run the checks always need human review.
-          paths="$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[].filename')"
-          if grep -q '^\.github/' <<< "$paths"; then
-            echo "This update changes GitHub configuration. Leaving it for review."
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+
+          pr="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER")"
+          jq -e --arg sha "$HEAD_SHA" '
+            .state == "open" and .draft == false and .base.ref == "main" and .head.sha == $sha
+          ' <<< "$pr" >/dev/null
+          # The metadata action verifies the first commit; require it to also be the exact PR head.
+          commits="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/commits?per_page=2")"
+          if ! jq -e --arg sha "$HEAD_SHA" '
+            length == 1 and .[0].sha == $sha and
+            .[0].author.login == "dependabot[bot]" and .[0].commit.verification.verified == true
+          ' <<< "$commits" >/dev/null; then
+            echo "Expected a single signed Dependabot commit. Leaving the PR open."
             exit 0
           fi
+
+          files="$(gh api --paginate --slurp "repos/$GH_REPO/pulls/$PR_NUMBER/files?per_page=100")"
+          if ! jq -e --argjson count "$(jq '.changed_files' <<< "$pr")" '
+            add | length == $count and length > 0 and
+            all(.[]; ((.filename | startswith(".github/")) or
+                      ((.previous_filename // "") | startswith(".github/"))) | not)
+          ' <<< "$files" >/dev/null; then
+            echo "File list is incomplete or changes GitHub configuration. Leaving the PR open."
+            exit 0
+          fi
+
           for attempt in {1..60}; do
-            run_id="$(gh api --method GET "repos/$GH_REPO/actions/workflows/CI.yml/runs" \
-              -f event=pull_request -f head_sha="$HEAD_SHA" \
-              --jq '.workflow_runs[0].id // empty')"
+            runs="$(gh api --method GET "repos/$GH_REPO/actions/workflows/CI.yml/runs" \
+              -f event=pull_request -f head_sha="$HEAD_SHA")"
+            run_id="$(jq -r --arg repo "$GH_REPO" --arg sha "$HEAD_SHA" --argjson pr "$PR_NUMBER" '
+              [.workflow_runs[] | select(
+                .head_repository.full_name == $repo and .head_sha == $sha and
+                any(.pull_requests[]?; .number == $pr and .base.ref == "main")
+              )][0].id // empty
+            ' <<< "$runs")"
             if [[ -n "$run_id" ]]; then
               conclusion="$(gh api "repos/$GH_REPO/actions/runs/$run_id" --jq '.conclusion // empty')"
               if [[ "$conclusion" == success ]]; then
-                # A green workflow can contain skipped jobs; require both existing jobs to pass.
                 jobs="$(gh api "repos/$GH_REPO/actions/runs/$run_id/jobs")"
                 jq -e '
                   [.jobs[] | select(.conclusion == "success") | .name] as $passed |
                   ["lint / Lint", "test / Rust tests"] - $passed == []
-                ' <<< "$jobs"
-                [[ "$(gh pr view "$PR_NUMBER" --json baseRefName --jq .baseRefName)" == main ]]
-                gh pr merge "$PR_NUMBER" --squash --match-head-commit "$HEAD_SHA"
+                ' <<< "$jobs" >/dev/null
+                echo "eligible=true" >> "$GITHUB_OUTPUT"
                 exit 0
               elif [[ -n "$conclusion" ]]; then
                 echo "CI concluded: $conclusion. Leaving the PR open."
@@ -71,5 +98,33 @@ jobs:
             fi
             sleep 20
           done
-          echo "Timed out waiting for CI on $HEAD_SHA. Leaving the PR open."
+          echo "Timed out waiting for CI. Leaving the PR open."
           exit 1
+
+  merge:
+    needs: verify
+    if: needs.verify.outputs.eligible == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Squash merge the tested head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GH_REPO" == "spanishpear/berry-rs" && "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+          pr="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER")"
+          jq -e --arg repo "$GH_REPO" --arg sha "$HEAD_SHA" '
+            .state == "open" and .draft == false and .base.ref == "main" and
+            .user.login == "dependabot[bot]" and .head.repo.full_name == $repo and .head.sha == $sha
+          ' <<< "$pr" >/dev/null
+          # GitHub rejects a changed head and enforces branch protections.
+          gh api --method PUT "repos/$GH_REPO/pulls/$PR_NUMBER/merge" \
+            -f sha="$HEAD_SHA" -f merge_method=squash --jq '.merged' | grep -qx true
