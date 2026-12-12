@@ -1,7 +1,10 @@
 //! Node bindings for the `berry` lockfile parser.
 //! Note - this is a slim public API file.
 
-use napi::bindgen_prelude::Buffer;
+mod object;
+
+use napi::Env;
+use napi::bindgen_prelude::{Buffer, Function, JsObjectValue, Object};
 use napi_derive::napi;
 
 // NOTE: this is in lib.rs for now ,but eventually we may want to separate
@@ -27,4 +30,43 @@ pub fn parse(file_contents: Buffer) -> napi::Result<u32> {
 pub fn parse_file(path: String) -> napi::Result<u32> {
   let lockfile = berry::parse_file(&path).map_err(|e| napi::Error::from_reason(e.to_string()))?;
   Ok(u32::try_from(lockfile.len()).unwrap_or(u32::MAX))
+}
+
+fn as_object(
+  env: Env,
+  bytes: &[u8],
+  keys: Option<&std::collections::HashSet<&str>>,
+) -> napi::Result<Object<'static>> {
+  let lockfile = berry::parse_bytes(bytes)
+    .map_err(|e| napi::Error::from_reason(e.describe(&String::from_utf8_lossy(bytes))))?;
+  let text = object::serialize(&lockfile, keys)?;
+  let global = env.get_global()?;
+  let json: Object = global.get_named_property("JSON")?;
+  let parse: Function<String, Object<'static>> = json.get_named_property("parse")?;
+  parse.call(text)
+}
+
+/// Parse a standard Yarn lockfile into a JavaScript object.
+///
+/// Keys are grouped package descriptors, and scalars (including metadata
+/// flags) are strings. The result uses the core parser's normalized views.
+#[napi(ts_return_type = "import('./lockfile-types.js').LockfileObject")]
+#[allow(clippy::needless_pass_by_value)]
+pub fn parse_object(env: Env, file_contents: Buffer) -> napi::Result<Object<'static>> {
+  as_object(env, &file_contents, None)
+}
+
+/// Parse and materialize only the requested package keys, plus metadata.
+///
+/// Selectors are exact keys of the full object, including grouped descriptors.
+/// Unknown selectors are omitted and duplicate selectors don't duplicate entries.
+#[napi(ts_return_type = "import('./lockfile-types.js').LockfileObject")]
+#[allow(clippy::needless_pass_by_value)]
+pub fn parse_selected(
+  env: Env,
+  file_contents: Buffer,
+  keys: Vec<String>,
+) -> napi::Result<Object<'static>> {
+  let keys = keys.iter().map(String::as_str).collect();
+  as_object(env, &file_contents, Some(&keys))
 }

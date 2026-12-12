@@ -15,6 +15,7 @@ crate-type = ["cdylib"]
 berry       = { workspace = true }
 napi        = { workspace = true }
 napi-derive = { workspace = true }
+serde_json  = { workspace = true }
 
 [build-dependencies]
 napi-build = { workspace = true }

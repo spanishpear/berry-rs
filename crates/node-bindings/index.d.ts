@@ -21,3 +21,9 @@ export declare function parse(fileContents: Buffer): number
  * (`path:line:column: message`).
  */
 export declare function parseFile(path: string): number
+
+/** Parse a standard Yarn lockfile into a JavaScript object with normalized lockfile views. */
+export declare function parseObject(fileContents: Buffer): import('./lockfile-types.js').LockfileObject
+
+/** Materialize only matching exact package keys, plus metadata. */
+export declare function parseSelected(fileContents: Buffer, keys: Array<string>): import('./lockfile-types.js').LockfileObject
