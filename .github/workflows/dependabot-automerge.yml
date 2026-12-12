@@ -1,0 +1,75 @@
+name: Dependabot automerge
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  automerge:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      # This privileged job never checks out or runs code from the PR.
+      - name: Verify Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@d7267f607e9d3fb96fc2fbe83e0af444713e90b7
+        with:
+          github-token: ${{ github.token }}
+      - name: Wait for CI and merge the tested revision
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-minor'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Updates to the workflows that run the checks always need human review.
+          paths="$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[].filename')"
+          if grep -q '^\.github/' <<< "$paths"; then
+            echo "This update changes GitHub configuration. Leaving it for review."
+            exit 0
+          fi
+          for attempt in {1..60}; do
+            run_id="$(gh api --method GET "repos/$GH_REPO/actions/workflows/CI.yml/runs" \
+              -f event=pull_request -f head_sha="$HEAD_SHA" \
+              --jq '.workflow_runs[0].id // empty')"
+            if [[ -n "$run_id" ]]; then
+              conclusion="$(gh api "repos/$GH_REPO/actions/runs/$run_id" --jq '.conclusion // empty')"
+              if [[ "$conclusion" == success ]]; then
+                # A green workflow can contain skipped jobs; require both existing jobs to pass.
+                jobs="$(gh api "repos/$GH_REPO/actions/runs/$run_id/jobs")"
+                jq -e '
+                  [.jobs[] | select(.conclusion == "success") | .name] as $passed |
+                  ["lint / Lint", "test / Rust tests"] - $passed == []
+                ' <<< "$jobs"
+                [[ "$(gh pr view "$PR_NUMBER" --json baseRefName --jq .baseRefName)" == main ]]
+                gh pr merge "$PR_NUMBER" --squash --match-head-commit "$HEAD_SHA"
+                exit 0
+              elif [[ -n "$conclusion" ]]; then
+                echo "CI concluded: $conclusion. Leaving the PR open."
+                exit 1
+              fi
+            fi
+            sleep 20
+          done
+          echo "Timed out waiting for CI on $HEAD_SHA. Leaving the PR open."
+          exit 1
