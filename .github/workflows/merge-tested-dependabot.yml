@@ -30,7 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           prs="$(gh api --paginate --slurp "repos/$GH_REPO/pulls?state=open&base=main&per_page=100" \
-            --jq 'add | map(select(.user.login == "dependabot[bot]" and .draft == false))')"
+            | jq 'add | map(select(.user.login == "dependabot[bot]" and .draft == false))')"
           while read -r pr; do
             [[ "$pr" =~ ^[1-9][0-9]*$ ]]
             details="$(gh api "repos/$GH_REPO/pulls/$pr")"
