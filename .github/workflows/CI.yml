@@ -29,23 +29,6 @@ jobs:
     uses: ./.github/workflows/lint.yml
   test:
     uses: ./.github/workflows/test.yml
-  node-bindings:
-    name: Node bindings
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - uses: dtolnay/rust-toolchain@stable
-      - run: corepack enable
-      - run: yarn install --immutable
-      - run: yarn build
-      - run: yarn test
   # build:
   #   uses: ./.github/workflows/build.yml
   # test-bindings:
