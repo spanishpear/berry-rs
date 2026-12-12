@@ -919,8 +919,9 @@ if (__napiLoadedBindingTarget === 'native' && nativeBinding !== __napiRequiredNa
 	}
 }
 
-const { parse, parseFile, parseObject } = nativeBinding
+const { parse, parseFile, parseObject, parseSelected } = nativeBinding
 export { parse }
 export { parseFile }
 export { parseObject }
+export { parseSelected }
 export const __napiBindingTarget = __napiLoadedBindingTarget

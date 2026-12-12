@@ -1,16 +1,53 @@
-//! Materialize the existing Rust lockfile views as JavaScript objects.
+//! Serialize the existing Rust views for one V8 object-materialization pass.
 
 use berry::{Descriptors, EntryView, Ident, LinkType, Lockfile};
-use napi::bindgen_prelude::{JsObjectValue, Object, ToNapiValue};
-use napi::{Env, Error, Property, Result};
+use napi::{Error, Result};
 use std::borrow::Cow;
+use std::collections::HashSet;
 
-fn own<V: ToNapiValue>(env: Env, object: &mut Object<'_>, key: &str, value: V) -> Result<()> {
-  // Dynamic dictionary keys must not invoke the inherited __proto__ setter.
-  let property = Property::new()
-    .with_name(&env, key)?
-    .with_napi_value(&env, value)?;
-  object.define_properties(&[property])
+struct Fields<'a> {
+  out: &'a mut Vec<u8>,
+  first: bool,
+}
+
+fn string(out: &mut Vec<u8>, value: &str) -> Result<()> {
+  serde_json::to_writer(out, value).map_err(|err| Error::from_reason(err.to_string()))
+}
+
+fn object(out: &mut Vec<u8>, write: impl FnOnce(&mut Fields<'_>) -> Result<()>) -> Result<()> {
+  out.push(b'{');
+  write(&mut Fields { out, first: true })?;
+  out.push(b'}');
+  Ok(())
+}
+
+impl Fields<'_> {
+  fn key(&mut self, key: &str) -> Result<()> {
+    if self.first {
+      self.first = false;
+    } else {
+      self.out.push(b',');
+    }
+    string(self.out, key)?;
+    self.out.push(b':');
+    Ok(())
+  }
+
+  fn string(&mut self, key: &str, value: &str) -> Result<()> {
+    self.key(key)?;
+    string(self.out, value)
+  }
+
+  fn object(&mut self, key: &str, write: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+    self.key(key)?;
+    self.out.push(b'{');
+    let parent_first = self.first;
+    self.first = true;
+    write(self)?;
+    self.first = parent_first;
+    self.out.push(b'}');
+    Ok(())
+  }
 }
 
 fn ident_key(ident: Ident<'_>) -> Cow<'_, str> {
@@ -20,15 +57,20 @@ fn ident_key(ident: Ident<'_>) -> Cow<'_, str> {
   }
 }
 
-fn map<'env, 'src>(
-  env: Env,
-  values: impl Iterator<Item = berry::Descriptor<'src>>,
-) -> Result<Object<'env>> {
-  let mut object = Object::new(&env)?;
-  for value in values {
-    own(env, &mut object, &ident_key(value.ident()), value.range())?;
+fn dependencies<'a>(
+  fields: &mut Fields<'_>,
+  name: &str,
+  items: impl ExactSizeIterator<Item = berry::Descriptor<'a>>,
+) -> Result<()> {
+  if items.len() != 0 {
+    fields.object(name, |fields| {
+      for value in items {
+        fields.string(&ident_key(value.ident()), value.range())?;
+      }
+      Ok(())
+    })?;
   }
-  Ok(object)
+  Ok(())
 }
 
 fn descriptor_key(descriptors: Descriptors<'_>) -> Cow<'_, str> {
@@ -51,8 +93,8 @@ fn descriptor_key(descriptors: Descriptors<'_>) -> Cow<'_, str> {
   )
 }
 
-// The core supplies defaults for two fields. Use the existing borrowed spans
-// to tell whether those fields were actually present on ordinary Yarn entries.
+// The core supplies defaults for two fields. The existing borrowed spans
+// let us distinguish an absent field from an explicit default.
 fn entry_offset(source: &str, entry: EntryView<'_>) -> Option<usize> {
   let raw = entry.descriptors().first()?.raw()?;
   (raw.as_ptr() as usize).checked_sub(source.as_ptr() as usize)
@@ -62,10 +104,87 @@ fn flag(value: bool) -> &'static str {
   if value { "true" } else { "false" }
 }
 
-pub fn materialize<'env>(env: Env, lockfile: &Lockfile<'_>) -> Result<Object<'env>> {
+fn package(fields: &mut Fields<'_>, entry: EntryView<'_>, input: Option<&str>) -> Result<()> {
+  for (key, value) in [
+    ("version", entry.version()),
+    ("resolution", entry.resolution()),
+    ("checksum", entry.checksum()),
+  ] {
+    if let Some(value) = value {
+      fields.string(key, value)?;
+    }
+  }
+  if let Some(conditions) = entry.conditions() {
+    // Unlike other scalar views, the core deliberately exposes raw condition
+    // text. Yarn quotes values such as "!os=win32" using JSON string syntax.
+    let decoded = conditions
+      .starts_with('"')
+      .then(|| serde_json::from_str::<String>(conditions).ok())
+      .flatten();
+    fields.string("conditions", decoded.as_deref().unwrap_or(conditions))?;
+  }
+  let language = entry.language_name();
+  if language != "unknown" || input.is_none_or(|text| text.contains("\n  languageName:")) {
+    fields.string("languageName", language)?;
+  }
+  match entry.link_type() {
+    LinkType::Soft => fields.string("linkType", "soft")?,
+    LinkType::Hard if input.is_none_or(|text| text.contains("\n  linkType:")) => {
+      fields.string("linkType", "hard")?;
+    }
+    LinkType::Hard => {}
+  }
+
+  dependencies(fields, "dependencies", entry.dependencies().iter())?;
+  dependencies(fields, "peerDependencies", entry.peer_dependencies().iter())?;
+
+  let bins = entry.bin().iter();
+  if bins.len() != 0 {
+    fields.object("bin", |fields| {
+      for (name, path) in bins {
+        fields.string(name, path)?;
+      }
+      Ok(())
+    })?;
+  }
+  let dep_meta = entry.dependencies_meta().iter();
+  if dep_meta.len() != 0 {
+    fields.object("dependenciesMeta", |fields| {
+      for (ident, value) in dep_meta {
+        fields.object(&ident_key(ident), |fields| {
+          for (key, value) in [
+            ("built", value.built),
+            ("optional", value.optional),
+            ("unplugged", value.unplugged),
+          ] {
+            if let Some(value) = value {
+              fields.string(key, flag(value))?;
+            }
+          }
+          Ok(())
+        })?;
+      }
+      Ok(())
+    })?;
+  }
+  let peer_meta = entry.peer_dependencies_meta().iter();
+  if peer_meta.len() != 0 {
+    fields.object("peerDependenciesMeta", |fields| {
+      for (ident, value) in peer_meta {
+        fields.object(&ident_key(ident), |fields| {
+          fields.string("optional", flag(value.optional))
+        })?;
+      }
+      Ok(())
+    })?;
+  }
+  Ok(())
+}
+
+pub fn serialize(lockfile: &Lockfile<'_>, keys: Option<&HashSet<&str>>) -> Result<String> {
   if lockfile.has_instance_graph() || !lockfile.compact().is_empty() {
     return Err(Error::from_reason(
-      "parseObject supports standard Yarn lockfiles, not instance graph or compact extensions",
+      "Object output supports standard Yarn lockfiles, not instance graph or compact extensions",
     ));
   }
   if !lockfile.remaining().trim().is_empty() {
@@ -74,97 +193,35 @@ pub fn materialize<'env>(env: Env, lockfile: &Lockfile<'_>) -> Result<Object<'en
     ));
   }
 
-  let mut result = Object::new(&env)?;
-  let mut metadata = Object::new(&env)?;
-  let source_meta = lockfile.metadata();
-  metadata.set("version", source_meta.version)?;
-  if !source_meta.cache_key.is_empty() {
-    metadata.set("cacheKey", source_meta.cache_key)?;
-  }
-  result.set("__metadata", metadata)?;
-
   let source = lockfile.source();
-  let mut entries = lockfile.entries().peekable();
-  while let Some(entry) = entries.next() {
-    let section_end = entries
-      .peek()
-      .and_then(|next| entry_offset(source, *next))
-      .unwrap_or(source.len());
-    let input = entry_offset(source, entry).and_then(|start| source.get(start..section_end));
-    let mut package = Object::new(&env)?;
-    for (key, value) in [
-      ("version", entry.version()),
-      ("resolution", entry.resolution()),
-      ("checksum", entry.checksum()),
-      ("conditions", entry.conditions()),
-    ] {
-      if let Some(value) = value {
-        package.set(key, value)?;
+  let capacity = keys.map_or(source.len(), |keys| {
+    keys.len().saturating_mul(512).min(source.len())
+  });
+  let mut json = Vec::with_capacity(capacity);
+  object(&mut json, |fields| {
+    fields.object("__metadata", |fields| {
+      let metadata = lockfile.metadata();
+      fields.string("version", metadata.version)?;
+      if !metadata.cache_key.is_empty() {
+        fields.string("cacheKey", metadata.cache_key)?;
       }
-    }
-    let language = entry.language_name();
-    if language != "unknown" || input.is_none_or(|text| text.contains("\n  languageName:")) {
-      package.set("languageName", language)?;
-    }
-    match entry.link_type() {
-      LinkType::Soft => package.set("linkType", "soft")?,
-      LinkType::Hard if input.is_none_or(|text| text.contains("\n  linkType:")) => {
-        package.set("linkType", "hard")?;
-      }
-      LinkType::Hard => {}
-    }
+      Ok(())
+    })?;
 
-    let deps = entry.dependencies().iter();
-    if deps.len() != 0 {
-      package.set("dependencies", map(env, deps)?)?;
-    }
-    let peers = entry.peer_dependencies().iter();
-    if peers.len() != 0 {
-      package.set("peerDependencies", map(env, peers)?)?;
-    }
-    let bins = entry.bin().iter();
-    if bins.len() != 0 {
-      let mut object = Object::new(&env)?;
-      for (name, path) in bins {
-        own(env, &mut object, name, path)?;
+    let mut entries = lockfile.entries().peekable();
+    while let Some(entry) = entries.next() {
+      let key = descriptor_key(entry.descriptors());
+      if keys.is_some_and(|keys| !keys.contains(key.as_ref())) {
+        continue;
       }
-      package.set("bin", object)?;
+      let section_end = entries
+        .peek()
+        .and_then(|next| entry_offset(source, *next))
+        .unwrap_or(source.len());
+      let input = entry_offset(source, entry).and_then(|start| source.get(start..section_end));
+      fields.object(&key, |fields| package(fields, entry, input))?;
     }
-    let dep_meta = entry.dependencies_meta().iter();
-    if dep_meta.len() != 0 {
-      let mut object = Object::new(&env)?;
-      for (ident, value) in dep_meta {
-        let mut meta = Object::new(&env)?;
-        for (key, value) in [
-          ("built", value.built),
-          ("optional", value.optional),
-          ("unplugged", value.unplugged),
-        ] {
-          if let Some(value) = value {
-            meta.set(key, flag(value))?;
-          }
-        }
-        own(env, &mut object, &ident_key(ident), meta)?;
-      }
-      package.set("dependenciesMeta", object)?;
-    }
-    let peer_meta = entry.peer_dependencies_meta().iter();
-    if peer_meta.len() != 0 {
-      let mut object = Object::new(&env)?;
-      for (ident, value) in peer_meta {
-        let mut meta = Object::new(&env)?;
-        meta.set("optional", flag(value.optional))?;
-        own(env, &mut object, &ident_key(ident), meta)?;
-      }
-      package.set("peerDependenciesMeta", object)?;
-    }
-    own(
-      env,
-      &mut result,
-      &descriptor_key(entry.descriptors()),
-      package,
-    )?;
-  }
-
-  Ok(result)
+    Ok(())
+  })?;
+  String::from_utf8(json).map_err(|err| Error::from_reason(err.to_string()))
 }
