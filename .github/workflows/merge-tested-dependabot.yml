@@ -1,0 +1,70 @@
+name: Merge tested Dependabot updates
+
+on:
+  schedule:
+    # Overnight in Sydney (2:17 am AEST / 3:17 am AEDT).
+    - cron: '17 16 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: merge-tested-dependabot
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    if: github.repository == 'spanishpear/berry-rs' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      # Run only trusted workflow code. No checkout, third-party actions, caches, or artifacts.
+      - name: Merge eligible Dependabot updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          prs="$(gh api --paginate --slurp "repos/$GH_REPO/pulls?state=open&base=main&per_page=100" \
+            --jq 'add | map(select(.user.login == "dependabot[bot]" and .draft == false))')"
+          while read -r pr; do
+            [[ "$pr" =~ ^[1-9][0-9]*$ ]]
+            details="$(gh api "repos/$GH_REPO/pulls/$pr")"
+            if ! jq -e --arg repo "$GH_REPO" '
+              .state == "open" and .draft == false and .base.ref == "main" and
+              .head.repo.full_name == $repo and .user.login == "dependabot[bot]" and
+              .commits == 1 and (.head.sha | test("^[a-f0-9]{40}$"))
+            ' <<< "$details" >/dev/null; then
+              continue
+            fi
+            sha="$(jq -r '.head.sha' <<< "$details")"
+            commits="$(gh api "repos/$GH_REPO/pulls/$pr/commits?per_page=2")"
+            if ! jq -e --arg sha "$sha" '
+              length == 1 and .[0].sha == $sha and .[0].author.login == "dependabot[bot]" and
+              .[0].commit.verification.verified == true
+            ' <<< "$commits" >/dev/null; then
+              continue
+            fi
+            files="$(gh api --paginate --slurp "repos/$GH_REPO/pulls/$pr/files?per_page=100")"
+            # Only npm/Yarn and Cargo manifests and lockfiles; never merge workflow changes.
+            if ! jq -e --argjson count "$(jq '.changed_files' <<< "$details")" '
+              add | length == $count and length > 0 and
+              all(.[]; (.previous_filename == null) and (.filename | (startswith(".github/") | not) and test(
+                "(^|/)(package[.]json|yarn[.]lock|Cargo[.]toml|Cargo[.]lock)$"
+              )))
+            ' <<< "$files" >/dev/null; then
+              echo "PR #$pr changes files outside the dependency allowlist; leaving it open."
+              continue
+            fi
+            # GitHub enforces required CI and rejects a changed head or a merge conflict.
+            if gh api --method PUT "repos/$GH_REPO/pulls/$pr/merge" \
+              -f sha="$sha" -f merge_method=squash --jq '.merged' | grep -qx true; then
+              echo "Merged PR #$pr."
+            else
+              echo "GitHub did not merge PR #$pr; leaving it open for the next run or review."
+            fi
+          done < <(jq -r '.[].number' <<< "$prs")
