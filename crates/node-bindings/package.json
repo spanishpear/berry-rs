@@ -16,6 +16,7 @@
 	],
 	"files": [
 		"index.d.ts",
+		"lockfile-types.d.ts",
 		"index.js"
 	],
 	"napi": {

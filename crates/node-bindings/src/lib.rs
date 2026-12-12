@@ -1,7 +1,10 @@
 //! Node bindings for the `berry` lockfile parser.
 //! Note - this is a slim public API file.
 
-use napi::bindgen_prelude::Buffer;
+mod object;
+
+use napi::Env;
+use napi::bindgen_prelude::{Buffer, Object};
 use napi_derive::napi;
 
 // NOTE: this is in lib.rs for now ,but eventually we may want to separate
@@ -27,4 +30,15 @@ pub fn parse(file_contents: Buffer) -> napi::Result<u32> {
 pub fn parse_file(path: String) -> napi::Result<u32> {
   let lockfile = berry::parse_file(&path).map_err(|e| napi::Error::from_reason(e.to_string()))?;
   Ok(u32::try_from(lockfile.len()).unwrap_or(u32::MAX))
+}
+
+/// Parse a standard Yarn lockfile into a JavaScript object. Keys are grouped
+/// package descriptors; scalars, including metadata flags, are strings.
+/// The object uses the core parser's normalized lockfile views.
+#[napi(ts_return_type = "import('./lockfile-types.js').LockfileObject")]
+#[allow(clippy::needless_pass_by_value)]
+pub fn parse_object(env: Env, file_contents: Buffer) -> napi::Result<Object<'static>> {
+  let lockfile = berry::parse_bytes(&file_contents)
+    .map_err(|e| napi::Error::from_reason(e.describe(&String::from_utf8_lossy(&file_contents))))?;
+  object::materialize(env, &lockfile)
 }
