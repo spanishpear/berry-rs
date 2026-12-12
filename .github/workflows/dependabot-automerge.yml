@@ -55,11 +55,11 @@ jobs:
             if [[ -n "$run_id" ]]; then
               conclusion="$(gh api "repos/$GH_REPO/actions/runs/$run_id" --jq '.conclusion // empty')"
               if [[ "$conclusion" == success ]]; then
-                # A green workflow can contain skipped jobs; require all three to pass.
+                # A green workflow can contain skipped jobs; require both existing jobs to pass.
                 jobs="$(gh api "repos/$GH_REPO/actions/runs/$run_id/jobs")"
                 jq -e '
                   [.jobs[] | select(.conclusion == "success") | .name] as $passed |
-                  ["lint / Lint", "test / Rust tests", "Node bindings"] - $passed == []
+                  ["lint / Lint", "test / Rust tests"] - $passed == []
                 ' <<< "$jobs"
                 [[ "$(gh pr view "$PR_NUMBER" --json baseRefName --jq .baseRefName)" == main ]]
                 gh pr merge "$PR_NUMBER" --squash --match-head-commit "$HEAD_SHA"
