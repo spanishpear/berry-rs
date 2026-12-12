@@ -6,8 +6,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   CARGO_TERM_COLOR: always
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 'on':
   push:
     branches:
