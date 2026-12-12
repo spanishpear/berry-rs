@@ -58,15 +58,15 @@ jobs:
             # Read Dependabot's release classifications from the verified commit, not the PR body.
             message="$(jq -r '.[0].commit.message' <<< "$commits")"
             if ! python3 -c '
-            import re, sys
-            message = sys.stdin.read()
-            block = re.search(r"^---[ \t]*\nupdated-dependencies:[ \t]*\n(.*?)^\.\.\.[ \t]*$", message, re.M | re.S)
-            if not block:
-                sys.exit(1)
-            rows = re.split(r"^- dependency-name:[ \t]*", block[1], flags=re.M)
-            allowed = {"version-update:semver-patch", "version-update:semver-minor"}
-            kinds = [re.findall(r"^  update-type:[ \t]*([^ \t\r\n]+)[ \t]*$", row, re.M) for row in rows[1:]]
-            sys.exit(0 if not rows[0].strip() and kinds and all(len(k) == 1 and k[0] in allowed for k in kinds) else 1)
+          import re, sys
+          message = sys.stdin.read()
+          block = re.search(r"^---[ \t]*\nupdated-dependencies:[ \t]*\n(.*?)^\.\.\.[ \t]*$", message, re.M | re.S)
+          if not block:
+              sys.exit(1)
+          rows = re.split(r"^- dependency-name:[ \t]*", block[1], flags=re.M)
+          allowed = {"version-update:semver-patch", "version-update:semver-minor"}
+          kinds = [re.findall(r"^  update-type:[ \t]*([^ \t\r\n]+)[ \t]*$", row, re.M) for row in rows[1:]]
+          sys.exit(0 if not rows[0].strip() and kinds and all(len(k) == 1 and k[0] in allowed for k in kinds) else 1)
             ' <<< "$message"; then
               echo "PR #$pr is not a verified patch or minor update; leaving it open."
               continue
