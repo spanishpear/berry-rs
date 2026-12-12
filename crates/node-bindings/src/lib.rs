@@ -32,9 +32,10 @@ pub fn parse_file(path: String) -> napi::Result<u32> {
   Ok(u32::try_from(lockfile.len()).unwrap_or(u32::MAX))
 }
 
-/// Parse a standard Yarn lockfile into a JavaScript object. Keys are grouped
-/// package descriptors; scalars, including metadata flags, are strings.
-/// The object uses the core parser's normalized lockfile views.
+/// Parse a standard Yarn lockfile into a JavaScript object.
+///
+/// Keys are grouped package descriptors, and scalars (including metadata
+/// flags) are strings. The result uses the core parser's normalized views.
 #[napi(ts_return_type = "import('./lockfile-types.js').LockfileObject")]
 #[allow(clippy::needless_pass_by_value)]
 pub fn parse_object(env: Env, file_contents: Buffer) -> napi::Result<Object<'static>> {
