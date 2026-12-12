@@ -34,7 +34,7 @@ jobs:
       - name: Verify files and wait for the checks on this PR
         id: checks
         if: >-
-          (steps.metadata.outputs.package-ecosystem == 'npm' ||
+          (steps.metadata.outputs.package-ecosystem == 'npm_and_yarn' ||
            steps.metadata.outputs.package-ecosystem == 'cargo') &&
           (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
            steps.metadata.outputs.update-type == 'version-update:semver-minor')
@@ -52,6 +52,16 @@ jobs:
           jq -e --arg sha "$HEAD_SHA" '
             .state == "open" and .draft == false and .base.ref == "main" and .head.sha == $sha
           ' <<< "$pr" >/dev/null
+          # The metadata action verifies the first commit; require it to also be the exact PR head.
+          commits="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/commits?per_page=2")"
+          if ! jq -e --arg sha "$HEAD_SHA" '
+            length == 1 and .[0].sha == $sha and
+            .[0].author.login == "dependabot[bot]" and .[0].commit.verification.verified == true
+          ' <<< "$commits" >/dev/null; then
+            echo "Expected a single signed Dependabot commit. Leaving the PR open."
+            exit 0
+          fi
+
           files="$(gh api --paginate --slurp "repos/$GH_REPO/pulls/$PR_NUMBER/files?per_page=100")"
           if ! jq -e --argjson count "$(jq '.changed_files' <<< "$pr")" '
             add | length == $count and length > 0 and
