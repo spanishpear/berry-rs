@@ -2,8 +2,32 @@ name: GitHub Actions security
 
 on:
   pull_request:
+    paths:
+      - '.github/workflows/**'
+      - 'action.yml'
+      - 'action.yaml'
+      - '**/action.yml'
+      - '**/action.yaml'
+      - '.github/dependabot.yml'
+      - '.github/dependabot.yaml'
+      - '.github/zizmor.yml'
+      - '.github/zizmor.yaml'
+      - 'zizmor.yml'
+      - 'zizmor.yaml'
   push:
     branches: [main]
+    paths:
+      - '.github/workflows/**'
+      - 'action.yml'
+      - 'action.yaml'
+      - '**/action.yml'
+      - '**/action.yaml'
+      - '.github/dependabot.yml'
+      - '.github/dependabot.yaml'
+      - '.github/zizmor.yml'
+      - '.github/zizmor.yaml'
+      - 'zizmor.yml'
+      - 'zizmor.yaml'
 
 permissions: {}
 
@@ -29,4 +53,5 @@ jobs:
           advanced-security: false
           annotations: true
           strict-collection: true
+          min-severity: low # Informational advice is not a failed security check.
           online-audits: false
