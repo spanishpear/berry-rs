@@ -36,6 +36,10 @@ const info = {
 if (mode === 'verify') {
   const result = requireNative(() => native(input));
   const expected = baseline(input);
+  assert.throws(
+    () => native(Buffer.from(new SharedArrayBuffer(8))),
+    /Buffer backed by non-shared memory/,
+  );
   assert.deepStrictEqual(result, expected);
   assert.equal(JSON.stringify(result), JSON.stringify(expected), 'object key order must match');
   const independent = native(input);

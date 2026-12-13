@@ -1,6 +1,6 @@
 //! Serialize the existing Rust views for one V8 object-materialization pass.
 
-use berry::{Descriptors, EntryView, Ident, LinkType, Lockfile};
+use berry::{Descriptors, EntryView, LinkType, Lockfile};
 use napi::{Error, Result};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -72,13 +72,6 @@ impl WriteFields for Fields<'_> {
   }
 }
 
-fn ident_key(ident: Ident<'_>) -> Cow<'_, str> {
-  match ident.scope() {
-    Some(_) => Cow::Owned(ident.to_string()),
-    None => Cow::Borrowed(ident.name()),
-  }
-}
-
 fn dependencies<'a>(
   fields: &mut impl WriteFields,
   name: &str,
@@ -87,7 +80,7 @@ fn dependencies<'a>(
   if items.len() != 0 {
     fields.nested(name, items.len(), |fields| {
       for value in items {
-        fields.string(&ident_key(value.ident()), value.range())?;
+        fields.string(value.ident().as_str(), value.range())?;
       }
       Ok(())
     })?;
@@ -173,7 +166,7 @@ fn package(fields: &mut impl WriteFields, entry: EntryView<'_>, input: Option<&s
   if dep_meta.len() != 0 {
     fields.nested("dependenciesMeta", dep_meta.len(), |fields| {
       for (ident, value) in dep_meta {
-        fields.object(&ident_key(ident), |fields| {
+        fields.object(ident.as_str(), |fields| {
           for (key, value) in [
             ("built", value.built),
             ("optional", value.optional),
@@ -193,7 +186,7 @@ fn package(fields: &mut impl WriteFields, entry: EntryView<'_>, input: Option<&s
   if peer_meta.len() != 0 {
     fields.nested("peerDependenciesMeta", peer_meta.len(), |fields| {
       for (ident, value) in peer_meta {
-        fields.object(&ident_key(ident), |fields| {
+        fields.object(ident.as_str(), |fields| {
           fields.string("optional", flag(value.optional))
         })?;
       }

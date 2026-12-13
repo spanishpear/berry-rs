@@ -1,47 +1,68 @@
-# Rust-only default object materialization (draft)
+# Rust-only object materialization (draft)
 
-On Linux GNU and the tested Node 24.24.0 runtime, the existing parseObject
-export probes Node’s experimental bulk object symbol. If available it uses
-the Rust-only Node-API builder automatically. It bulk-builds the root and
-larger maps, and defines own data properties on normal JS objects for small
-shapes. No C++ source, sidecar, caller tape, callback, parser-core change,
-heap tuning, new dependency, package-script, or CI change is needed. Other
-Node/OS versions and inputs outside the fast path's budget keep the existing
-stable JSON bridge. parseSelected is unchanged.
+The default `parseObject(Buffer)` uses an opaque Node-API object builder on
+Linux GNU with the tested Node 24.24.0 runtime. For ASCII lockfiles at least
+512,000 bytes, Rust workers prepare a compact private field tape before the
+calling isolate constructs the final, fully materialized JavaScript object.
+The core Yarn parser and `parseSelected` are unchanged. No C++ addon,
+private V8 ABI, opt-in switch, or JavaScript decoder ships with this PR.
 
-The implementation uses documented opaque N-API handles, not Rust casts of
-Node handles to V8 types. Only documented function symbols are dynamically
-resolved; a missing symbol never becomes a hard runtime dependency. The
-experimental ABI is restricted to the exact tested Node release on purpose.
-Property helpers use a fresh ordinary object’s prototype. They create own
-data properties, not setters. Child object handles escape their scopes
-before the scopes close, and caches do not cross callbacks or isolates.
+The workers index repeated dependency names and short scalar values before
+the V8 thread starts creating objects. The renderer can then reuse a live,
+immutable string handle by index rather than hash or compare the same string
+again. The tables and tape are bounded, the scratch buffer is reused on the
+calling thread, and no V8 handle crosses a thread or survives the call.
+Package objects use ordinary writable, enumerable, configurable own data
+properties. Dynamic maps and the root can use Node's bulk allocation path.
 
-Node header for the exact C ABI:
-https://github.com/nodejs/node/blob/v24.24.0/src/js_native_api.h
-Runtime implementation:
-https://github.com/nodejs/node/blob/v24.24.0/src/js_native_api_v8.cc
+Inputs outside the tape budget, non-ASCII inputs, and small inputs retain
+the direct Rust builder. Other runtimes keep the original JSON bridge
+rather than calling an untested experimental ABI. `parseObject` rejects a
+Buffer backed by shared memory before borrowing its bytes; Rust workers
+must not read memory another JavaScript isolate can mutate concurrently.
 
-## Reproduce locally
+Node [ABI declaration](https://github.com/nodejs/node/blob/v24.24.0/src/js_native_api.h)
+and [implementation](https://github.com/nodejs/node/blob/v24.24.0/src/js_native_api_v8.cc).
 
-Build the stable addon from the base commit and this candidate with Cargo
-in release mode, and save the resulting shared objects as separate .node
-files. The checked-in benchmark README documents pinned public fixtures and
-the synthetic generator. The synthetic lock is 23,906,402 bytes, seed
-12517137, SHA-256 8a392476559d61d7dc4269e1312e8e4907e890297bac0ee7c7748f1ac4712700.
+## Reproduce and verify
+
+Build both addons in release mode and save the resulting library as a
+`.node` file. The [benchmark README](README.md) identifies the pinned real
+lockfiles and the generator. The exact 24 MB fixture is 23,906,402 bytes,
+seed 12517137, with SHA-256
+`8a392476559d61d7dc4269e1312e8e4907e890297bac0ee7c7748f1ac4712700`.
 
     driver=crates/node-bindings/benchmark/native-object.mjs
     node "$driver" /tmp/baseline.node /tmp/candidate.node /tmp/yarn.lock verify
-    RAYON_NUM_THREADS=4 node --max-old-space-size=3072 "$driver" /tmp/baseline.node /tmp/candidate.node /tmp/yarn.lock baseline 15
-    RAYON_NUM_THREADS=4 node --max-old-space-size=3072 "$driver" /tmp/baseline.node /tmp/candidate.node /tmp/yarn.lock native 15
+    node --max-old-space-size=3072 "$driver" /tmp/baseline.node /tmp/candidate.node /tmp/yarn.lock baseline-use 15
+    node --max-old-space-size=3072 "$driver" /tmp/baseline.node /tmp/candidate.node /tmp/yarn.lock native-use 15
 
-The verify mode fails if the package entry accidentally takes the JSON
-fallback. It checks values, order, independent mutability, error parity and
-small-fixture worker isolates. For full parse followed by reading every
-resolution and dependency map, compare baseline-use and native-use. For a
-first parse with no warm-ups, run cold-baseline and cold-native in new
-processes. File I/O and addon loading are outside all timings.
+The verification driver exercises the package loader and fails if the tested
+native run silently uses the JSON bridge. It compares the complete graph,
+serialized key order, independent mutation, errors, and a worker isolate.
+The benchmark excludes file I/O and addon loading. Use fresh processes for
+first-call comparisons; compare both `parseObject` and parse followed by
+reading every package resolution and enumerating dependency keys.
 
-This replaces the earlier C++ draft, not the stable JSON fallback. The old
-C++ prototype's 116.4 ms warmed result does not apply to this path. Keep the
-PR draft until measured latency and memory justify rolling out the change.
+The earlier C++ reference is a benchmark control, not a package dependency.
+Do not infer a 125 ms result from this draft's relative timings.
+
+## Experimental results
+
+On the official Linux x64 Node 24.24.0 binary, an alternating, matched run
+of the generic Rust build and the PGO C++ control gave these medians.
+The work timed includes parsing and reading every package resolution and
+dependency key list; the checksums of the traversals matched.
+
+| Workload | C++ control | Rust-only Node-API | Samples per variant |
+| --- | ---: | ---: | ---: |
+| Exact 24 MB fixture | 2,233 ms | 2,112 ms | 11 |
+| Rotation of Backstage, Fluent UI and Strapi | 27.7 ms | 32.4 ms | 15 |
+
+The median of the per-round Rust/C++ ratios was **1.025** on the large
+fixture and **1.174** across the public fixture rotation. On the large
+fixture the separate parse-phase medians were 1,429 and 1,741 ms, so this
+is not parse-only parity. The machine was heavily variable; report
+matched ratios and repeated workloads rather than treating these absolute
+times as release performance. An earlier selective string-index experiment
+reused 422,377 handles on the target without changing the output object.
