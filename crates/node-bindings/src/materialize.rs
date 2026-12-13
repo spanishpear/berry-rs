@@ -86,7 +86,7 @@ fn create_object(env: &Env) -> Result<sys::napi_value> {
   let mut out = null_mut();
   // SAFETY: env is the current callback's Node environment and out is valid.
   status(
-    unsafe { sys::napi_create_object(env.raw(), &mut out) },
+    unsafe { sys::napi_create_object(env.raw(), &raw mut out) },
     "create object",
   )?;
   Ok(out)
@@ -102,7 +102,7 @@ impl<'env> LocalScope<'env> {
     let mut raw = null_mut();
     // SAFETY: this opens a child scope of the current Node callback.
     status(
-      unsafe { sys::napi_open_escapable_handle_scope(env.raw(), &mut raw) },
+      unsafe { sys::napi_open_escapable_handle_scope(env.raw(), &raw mut raw) },
       "open object scope",
     )?;
     Ok(Self { env, raw })
@@ -113,7 +113,7 @@ impl<'env> LocalScope<'env> {
     // SAFETY: callers pass a value from this active child scope. Consuming self
     // permits only one escape; Drop closes it after the result is transferred.
     status(
-      unsafe { sys::napi_escape_handle(self.env.raw(), self.raw, local, &mut parent) },
+      unsafe { sys::napi_escape_handle(self.env.raw(), self.raw, local, &raw mut parent) },
       "escape object scope",
     )?;
     Ok(parent)
@@ -163,7 +163,7 @@ impl<'env> Context<'env> {
     // SAFETY: ordinary was allocated in this callback; looking up its
     // prototype does not consult a mutable global Object binding.
     status(
-      unsafe { sys::napi_get_prototype(env.raw(), ordinary, &mut prototype) },
+      unsafe { sys::napi_get_prototype(env.raw(), ordinary, &raw mut prototype) },
       "read intrinsic Object prototype",
     )?;
     let mut cx = Self {
@@ -193,11 +193,11 @@ impl<'env> Context<'env> {
     // Node copies it synchronously. The selected ABI uses explicit lengths.
     let result = unsafe {
       if let (true, Some(create_key)) = (key, self.api.property_key) {
-        create_key(self.env.raw(), bytes, input.len(), &mut out)
+        create_key(self.env.raw(), bytes, input.len(), &raw mut out)
       } else if input.is_ascii() {
-        sys::napi_create_string_latin1(self.env.raw(), bytes, length, &mut out)
+        sys::napi_create_string_latin1(self.env.raw(), bytes, length, &raw mut out)
       } else {
-        sys::napi_create_string_utf8(self.env.raw(), bytes, length, &mut out)
+        sys::napi_create_string_utf8(self.env.raw(), bytes, length, &raw mut out)
       }
     };
     status(result, "create lockfile string")?;
@@ -257,7 +257,7 @@ impl<'a> Fields<'a> {
             self.names.as_ptr(),
             self.values.as_ptr(),
             n,
-            &mut out,
+            &raw mut out,
           )
         },
         "bulk-create lockfile object",
@@ -320,7 +320,7 @@ impl WriteFields for Fields<'_> {
   }
 }
 
-pub(crate) fn try_object(env: &Env, lockfile: &Lockfile<'_>) -> Result<Option<Object<'static>>> {
+pub fn try_object(env: &Env, lockfile: &Lockfile<'_>) -> Result<Option<Object<'static>>> {
   let Some(api) = load_api() else {
     return Ok(None);
   };
@@ -328,7 +328,7 @@ pub(crate) fn try_object(env: &Env, lockfile: &Lockfile<'_>) -> Result<Option<Ob
   // SAFETY: env is the current callback's environment and runtime is a
   // writable out pointer. Node supplies an immutable process-owned record.
   status(
-    unsafe { sys::napi_get_node_version(env.raw(), &mut runtime) },
+    unsafe { sys::napi_get_node_version(env.raw(), &raw mut runtime) },
     "read Node runtime version",
   )?;
   // SAFETY: a nonnull result refers to the version record owned by Node.

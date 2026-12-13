@@ -5,7 +5,7 @@ use napi::{Error, Result};
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-pub(crate) trait WriteFields {
+pub trait WriteFields {
   fn string(&mut self, key: &str, value: &str) -> Result<()>;
 
   fn nested(
@@ -203,7 +203,7 @@ fn package(fields: &mut impl WriteFields, entry: EntryView<'_>, input: Option<&s
   Ok(())
 }
 
-pub(crate) fn validate(lockfile: &Lockfile<'_>) -> Result<()> {
+pub fn validate(lockfile: &Lockfile<'_>) -> Result<()> {
   if lockfile.has_instance_graph() || !lockfile.compact().is_empty() {
     return Err(Error::from_reason(
       "Object output supports standard Yarn lockfiles, not instance graph or compact extensions",
@@ -218,7 +218,7 @@ pub(crate) fn validate(lockfile: &Lockfile<'_>) -> Result<()> {
   Ok(())
 }
 
-pub(crate) fn write_lockfile(
+pub fn write_lockfile(
   lockfile: &Lockfile<'_>,
   keys: Option<&HashSet<&str>>,
   fields: &mut impl WriteFields,
