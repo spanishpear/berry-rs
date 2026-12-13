@@ -150,7 +150,7 @@ struct Context<'env> {
 }
 
 impl<'env> Context<'env> {
-  fn new(env: &'env Env, api: Api, source: &'env str) -> Result<Self> {
+  fn new(env: &'env Env, api: Api, source: &'env str, cache_strings: bool) -> Result<Self> {
     let ordinary = create_object(env)?;
     let mut prototype = null_mut();
     // SAFETY: ordinary was allocated in this callback; looking up its
@@ -159,9 +159,13 @@ impl<'env> Context<'env> {
       unsafe { sys::napi_get_prototype(env.raw(), ordinary, &raw mut prototype) },
       "read intrinsic Object prototype",
     )?;
-    let cache_size = (source.len() / 48)
-      .next_power_of_two()
-      .clamp(64, CACHE_SIZE);
+    let cache_size = if cache_strings {
+      (source.len() / 48)
+        .next_power_of_two()
+        .clamp(64, CACHE_SIZE)
+    } else {
+      64
+    };
     let mut cx = Self {
       env,
       source,
@@ -185,13 +189,23 @@ impl<'env> Context<'env> {
   }
 
   fn string(&self, input: &str, key: bool) -> Result<sys::napi_value> {
+    self.make_string(input, key, input.is_ascii())
+  }
+
+  fn tape_string(&self, input: &str, key: bool) -> Result<sys::napi_value> {
+    // The caller checks the source once, and the private encoder rejects a
+    // non-ASCII appendix. Each shard already deduplicates its own atoms.
+    debug_assert!(input.is_ascii());
+    self.make_string(input, key, true)
+  }
+
+  fn make_string(&self, input: &str, key: bool, ascii: bool) -> Result<sys::napi_value> {
     let mut out = null_mut();
     let bytes = input.as_ptr().cast();
     let length = isize::try_from(input.len())
       .map_err(|_| Error::from_reason("Lockfile string is too large"))?;
     // SAFETY: input is a valid Rust string for the duration of the C call;
     // Node copies it synchronously. The selected ABI uses explicit lengths.
-    let ascii = input.is_ascii();
     let key_api = if ascii {
       self.api.latin1_key.or(self.api.property_key)
     } else {
@@ -477,7 +491,7 @@ pub fn try_object(env: &Env, lockfile: &Lockfile<'_>) -> Result<Option<Object<'s
   {
     return Ok(Some(result));
   }
-  let cx = Context::new(env, api, lockfile.source())?;
+  let cx = Context::new(env, api, lockfile.source(), true)?;
   let mut root = Fields::new(&cx, lockfile.len() + 1, true);
   object::write_lockfile(lockfile, None, &mut root)?;
   Ok(Some(Object::from_raw(env.raw(), root.finish()?)))

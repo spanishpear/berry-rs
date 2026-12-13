@@ -93,7 +93,7 @@ impl<'a> Reader<'a> {
         self.word()? as usize,
       )
     };
-    let value = cx.cached(
+    let value = cx.tape_string(
       s.get(offset..offset.saturating_add(len))
         .ok_or_else(corrupt)?,
       key,
@@ -170,7 +170,7 @@ pub(super) fn render(env: &Env, api: Api, source: &str, encoded: &[u8]) -> Resul
   if width < 8 || chunks == 0 || (chunks as usize) > bytes.len() / width {
     return Err(corrupt());
   }
-  let cx = Context::new(env, api, source)?;
+  let cx = Context::new(env, api, source, false)?;
   let mut root = Fields::new(&cx, source.len() / 768, true);
   let mut atoms = vec![null_mut(); 1 << 14];
   for (i, shard) in bytes.chunks_exact(width).take(chunks as usize).enumerate() {

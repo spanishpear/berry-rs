@@ -66,3 +66,33 @@ is not parse-only parity. The machine was heavily variable; report
 matched ratios and repeated workloads rather than treating these absolute
 times as release performance. An earlier selective string-index experiment
 reused 422,377 handles on the target without changing the output object.
+
+### ASCII tape replay
+
+Each shard already has an atom table. The replay path uses that table
+directly rather than rechecking ASCII and hashing each newly defined
+string a second time on the Node thread. The non-tape path keeps the
+general string cache and Unicode support.
+
+With the official Node 24.24 Linux x64 build, two alternating 11-round
+parse-only runs on the same 24 MB input showed the replay change at
+**0.946×** and **0.951×** the previous Rust latency by per-round median.
+The C++ comparison varied: **1.138×** and **0.909×** in those two runs.
+The C++ process medians were 1,057 ms and 651 ms respectively, so neither
+run verifies the historical 125 ms target. On 18 rotating real-lockfile
+parse-and-read rounds the paired ratio against previous Rust was **0.921×**.
+
+The candidate matched the complete output, serialized key order, and
+prototype for the 24 MB fixture and Backstage, Fluent UI and Strapi. It
+also matched the existing Rust output when a skewed synthetic lockfile
+exceeded one tape shard's budget and fell back to direct materialization.
+
+Two more independent 11-round runs compared the same flag-free build
+with both the draft and a variant that kept a short-value cache. The
+flag-free build's paired ratios against the previous draft were 0.785×
+and 0.813×. Against C++ they were 1.030× and 0.853×. The latter run
+selected an affinity mask using idle CPU counters before any timings;
+both implementations used the same mask. The alternative string cache
+and pipelined reader were not adopted. These experiments support a
+repeatable improvement over the previous draft, but the C++ comparison
+still varies by runner conditions.
