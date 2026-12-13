@@ -1,0 +1,19 @@
+[package]
+name = "berry-v8-research"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+berry = { path = "../../../berry-core" }
+rayon = "=1.11.0"
+serde_json = "=1.0.145"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
