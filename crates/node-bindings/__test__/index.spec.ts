@@ -1,7 +1,7 @@
 import test from 'ava'
 import fs from 'node:fs'
 
-import { parse, parseFile, parseObject, parseSelected } from '../entry.js'
+import { parse, parseFile, parseObject, parseSelected } from '../index'
 
 test('can parse a file', (t) => {
 	// cwd is actually not the test dir, but the root of the project

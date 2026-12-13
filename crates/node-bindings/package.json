@@ -2,8 +2,7 @@
 	"name": "@berry/core",
 	"version": "1.0.0",
 	"description": "Javascript bindings for Berry, a rust crate for parsing yarn lockfiles",
-	"main": "entry.js",
-	"types": "index.d.ts",
+	"main": "index.js",
 	"repository": "git@github.com:spanishpear/berry.git",
 	"license": "MIT",
 	"type": "module",
@@ -18,9 +17,7 @@
 	"files": [
 		"index.d.ts",
 		"lockfile-types.d.ts",
-		"index.js",
-		"entry.js",
-		"berry-v8.node"
+		"index.js"
 	],
 	"napi": {
 		"binaryName": "berry",
@@ -38,8 +35,8 @@
 	"scripts": {
 		"artifacts": "napi artifacts",
 		"bench": "node --import @oxc-node/core/register benchmark/bench.ts",
-		"build": "node benchmark/v8-experiment/build-package.cjs release",
-		"build:debug": "node benchmark/v8-experiment/build-package.cjs debug",
+		"build": "napi build --platform --release --esm --strip --pipe 'prettier --write'",
+		"build:debug": "napi build --platform --esm --pipe 'prettier --write'",
 		"format": "run-p format:prettier format:rs format:toml",
 		"format:prettier": "prettier . -w",
 		"format:toml": "taplo format",

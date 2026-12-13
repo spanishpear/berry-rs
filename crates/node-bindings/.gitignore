@@ -4,5 +4,3 @@
 !.yarn/releases
 !.yarn/sdks
 !.yarn/versions
-
-/berry-v8.node

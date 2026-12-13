@@ -1,6 +1,7 @@
 //! Node bindings for the `berry` lockfile parser.
 //! Note - this is a slim public API file.
 
+mod materialize;
 mod object;
 
 use napi::Env;
@@ -39,6 +40,11 @@ fn as_object(
 ) -> napi::Result<Object<'static>> {
   let lockfile = berry::parse_bytes(bytes)
     .map_err(|e| napi::Error::from_reason(e.describe(&String::from_utf8_lossy(bytes))))?;
+  if keys.is_none()
+    && let Some(result) = materialize::try_object(&env, &lockfile)?
+  {
+    return Ok(result);
+  }
   let text = object::serialize(&lockfile, keys)?;
   let global = env.get_global()?;
   let json: Object = global.get_named_property("JSON")?;
