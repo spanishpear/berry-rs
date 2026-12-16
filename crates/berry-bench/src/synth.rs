@@ -413,6 +413,36 @@ fn fake_hash(rng: &mut Rng, hex_len: usize) -> String {
   s
 }
 
+/// Standard padded base64 of the bytes spelled by an even-length hex string.
+fn hex_to_base64(hex: &str) -> String {
+  const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let bytes: Vec<u8> = hex
+    .as_bytes()
+    .as_chunks::<2>()
+    .0
+    .iter()
+    .map(|pair| {
+      let pair = std::str::from_utf8(pair.as_slice()).expect("fake_hash emits ASCII hex");
+      u8::from_str_radix(pair, 16).expect("fake_hash emits ASCII hex")
+    })
+    .collect();
+  let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+  for chunk in bytes.chunks(3) {
+    let n = chunk
+      .iter()
+      .enumerate()
+      .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+    for i in 0..4 {
+      out.push(if i <= chunk.len() {
+        char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize])
+      } else {
+        '='
+      });
+    }
+  }
+  out
+}
+
 /// Pass 1: decide kinds, names, versions and descriptor ranges.
 #[expect(
   clippy::too_many_lines,
@@ -914,8 +944,9 @@ fn render_body(
     Kind::Npm => !rng.chance(p.hard_without_checksum),
     _ => false,
   };
-  if checksum {
-    let _ = writeln!(out, "  checksum: 10/{}", fake_hash(rng, 128));
+  let checksum = checksum.then(|| fake_hash(rng, 128));
+  if let Some(hash) = &checksum {
+    let _ = writeln!(out, "  checksum: 10/{hash}");
   }
 
   // conditions
@@ -927,6 +958,14 @@ fn render_body(
     })
   {
     let _ = writeln!(out, "  conditions: {}", rng.pick(CONDITIONS));
+  }
+
+  // Fork-shaped lockfiles also record the tarball's SRI hash. Derived from
+  // the checksum so the RNG stream, and the standard fixture, are unchanged.
+  if format == Format::CompactSparse
+    && let Some(hash) = &checksum
+  {
+    let _ = writeln!(out, "  integrity: sha512-{}", hex_to_base64(hash));
   }
 
   // Populate the optional graph slabs on a stable subset without changing
@@ -1184,6 +1223,34 @@ pub fn parse_size(s: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn hex_to_base64_matches_rfc4648_vectors() {
+    for (hex, b64) in [
+      ("", ""),
+      ("66", "Zg=="),
+      ("666f", "Zm8="),
+      ("666f6f", "Zm9v"),
+      ("fbff", "+/8="),
+    ] {
+      assert_eq!(hex_to_base64(hex), b64, "{hex}");
+    }
+  }
+
+  #[test]
+  fn only_compact_fixture_has_integrity() {
+    let p = Profile::default();
+    let standard = generate(7, Target::Entries(300), &p).0;
+    let compact = generate_with_format(7, Target::Entries(300), &p, Format::CompactSparse).0;
+    assert!(!standard.contains("  integrity: "));
+    let lf = berry::ParseOptions::extended().parse(&compact).unwrap();
+    let with = lf.entries().filter(|e| e.integrity().is_some()).count();
+    assert!(with > 0);
+    assert!(
+      lf.entries()
+        .all(|e| e.integrity().is_none() || e.checksum().is_some())
+    );
+  }
 
   #[test]
   fn deterministic_for_same_seed() {

@@ -74,9 +74,19 @@ fn chunked_parse_keeps_integrity() {
   }
 }
 
-/// Every `  integrity:` line of a real lockfile surfaces through the accessor,
-/// and sequential, chunked and parallel parses agree. Skipped unless
-/// `BERRY_INTEGRITY_LOCKFILE` names a file.
+/// Whether `v` is a whitespace-separated list of SRI digests using one of
+/// the algorithms npm publishes.
+fn is_sri(v: &str) -> bool {
+  let algos = ["sha1-", "sha256-", "sha384-", "sha512-"];
+  v.split_ascii_whitespace()
+    .all(|d| algos.iter().any(|a| d.len() > a.len() && d.starts_with(a)))
+    && !v.trim().is_empty()
+}
+
+/// Every `  integrity:` line of a real lockfile surfaces through the accessor
+/// with the same value, and sequential, chunked, parallel and file parses
+/// agree. Assumes, as Yarn guarantees, at most one `integrity` per entry.
+/// Skipped unless `BERRY_INTEGRITY_LOCKFILE` names a file.
 #[test]
 fn external_lockfile_with_integrity() {
   let Some(path) = std::env::var_os("BERRY_INTEGRITY_LOCKFILE") else {
@@ -84,23 +94,28 @@ fn external_lockfile_with_integrity() {
     return;
   };
   let src = std::fs::read_to_string(&path).expect("read BERRY_INTEGRITY_LOCKFILE");
+  let expected: Vec<&str> = src
+    .lines()
+    .filter_map(|l| l.strip_prefix("  integrity: "))
+    .map(|v| v.trim_end_matches('\r').trim_matches('"'))
+    .collect();
+  assert!(!expected.is_empty(), "fixture has no integrity lines");
+  assert!(
+    expected.iter().all(|v| is_sri(v)),
+    "non-SRI integrity value"
+  );
+
   let options = ParseOptions::extended();
+  let values = |lf: &berry::Lockfile<'_>| -> Vec<String> {
+    lf.entries()
+      .filter_map(|e| e.integrity().map(str::to_owned))
+      .collect()
+  };
   let lf = options.parse(&src).expect("parse");
   assert_eq!(lf.remaining(), "");
-  let lines = src
-    .lines()
-    .filter(|l| l.starts_with("  integrity: "))
-    .count();
-  let parsed = lf.entries().filter_map(|e| e.integrity()).count();
-  assert!(lines > 0, "fixture has no integrity lines");
-  assert_eq!(parsed, lines);
-  assert!(
-    lf.entries()
-      .filter_map(|e| e.integrity())
-      .all(|i| i.starts_with("sha512-"))
-  );
+  assert_eq!(values(&lf), expected);
+  let file = options.parse_file(&path).expect("parse_file");
+  assert_eq!(values(&file), expected);
   let sequential = berry::__parse_chunked_with(&src, usize::MAX, options);
   same_result(&Ok(lf), &sequential).unwrap();
-  let file = options.parse_file(&path).expect("parse_file");
-  assert_eq!(file.entries().filter_map(|e| e.integrity()).count(), lines);
 }

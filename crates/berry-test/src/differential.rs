@@ -364,6 +364,8 @@ const FRAGMENTS: &[&str] = &[
   "  unknownKey: value\n",
   "  languageName: node\n",
   "  checksum: 10/abc\n",
+  "  integrity: sha512-q+Z/9w==\n",
+  "  integrity: \"sha512-q+Z/9w== sha1-AAAA\"\n",
   "  conditions: os=linux\n",
   "\"n@npm:1\":\n",
   "n@npm:1, n@npm:2:\n",

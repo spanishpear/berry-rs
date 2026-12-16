@@ -221,8 +221,9 @@ impl<'l> EntryView<'l> {
     self.rec.checksum.opt(self.src)
   }
 
-  /// `integrity` (raw value): the npm `dist.integrity` SRI string of the
-  /// fetched tarball, e.g. `sha512-<base64>`. Written by Yarn forks that
+  /// `integrity`: the npm `dist.integrity` SRI string of the fetched tarball,
+  /// e.g. `sha512-<base64>`, with surrounding quotes stripped (SRI never
+  /// contains characters that need escapes). Written by Yarn forks that
   /// record tarball hashes; absent in stock Yarn lockfiles.
   #[inline]
   #[must_use]

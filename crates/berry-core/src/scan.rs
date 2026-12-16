@@ -305,7 +305,7 @@ fn scalar_property(
       }
     },
     Key::Checksum => scalars.rec.checksum = Span::new(v, le),
-    Key::Integrity => scalars.rec.integrity = Span::new(v, le),
+    Key::Integrity => scalars.rec.integrity = unquote(b, v, le),
     Key::Conditions => scalars.conditions = Span::new(v, le),
     Key::LinkType => match &b[v..le] {
       b"hard" => scalars.rec.flags.set_link_soft(false),
@@ -564,18 +564,27 @@ mod tests {
     let lf = parse(
       "a@npm:1:\n  version: 1\n  checksum: 10/ab\n  integrity: sha512-q+Z/9w==\n  languageName: node\n  linkType: hard\n\n\
        b@npm:1:\n  integrity: sha512-x\n\n\
-       c@npm:1:\n  checksum: 10/cd\n",
+       c@npm:1:\n  checksum: 10/cd\n\n\
+       d@npm:1:\n  integrity: \"sha512-q+Z/9w== sha1-AAAA\"\n\n\
+       e@npm:1:\n  integrity: \"\"\n",
     )
     .unwrap();
-    assert_eq!((lf.len(), lf.remaining()), (3, ""));
-    let [a, b, c] = [0, 1, 2].map(|i| lf.entry(i).unwrap());
+    assert_eq!((lf.len(), lf.remaining()), (5, ""));
+    let [both, only, bare, multi, empty] = [0, 1, 2, 3, 4].map(|i| lf.entry(i).unwrap());
+    // Yarn JSON-quotes values that are not plain scalars (e.g. multi-digest
+    // SRI); SRI has no characters that need escapes, so stripping is decoding.
+    assert_eq!(multi.integrity(), Some("sha512-q+Z/9w== sha1-AAAA"));
+    assert_eq!(empty.integrity(), Some(""));
     assert_eq!(
-      (a.checksum(), a.integrity()),
+      (both.checksum(), both.integrity()),
       (Some("10/ab"), Some("sha512-q+Z/9w=="))
     );
-    assert_eq!((b.checksum(), b.integrity()), (None, Some("sha512-x")));
-    assert_eq!((c.checksum(), c.integrity()), (Some("10/cd"), None));
-    assert!(format!("{a:?}").contains(r#"integrity: Some("sha512-q+Z/9w==")"#));
+    assert_eq!(
+      (only.checksum(), only.integrity()),
+      (None, Some("sha512-x"))
+    );
+    assert_eq!((bare.checksum(), bare.integrity()), (Some("10/cd"), None));
+    assert!(format!("{both:?}").contains(r#"integrity: Some("sha512-q+Z/9w==")"#));
   }
 
   #[test]
