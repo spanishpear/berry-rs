@@ -63,8 +63,8 @@ crates/berry-core/src/
 5. The per-chunk span tables ("segments") are the final storage of the
    returned `berry::Lockfile`; every accessor (`EntryView::dependencies()`,
    `Descriptor::ident()`, ...) slices the source text on access. Hot entry
-   fields (`descs`, `deps`, `version`, `resolution`, `checksum`, packed `flags`,
-   and side-table indices) live in 48-byte `EntryRec` rows while infrequently
+   fields (`descs`, `deps`, `version`, `resolution`, `checksum`, `integrity`,
+   packed `flags`, and side-table indices) live in 56-byte `EntryRec` rows while infrequently
    populated fields (`peerDependencies`, `bin`, custom `languageName`,
    `conditions`, `dependenciesMeta`, `peerDependenciesMeta`, and `instanceGraph`
    ranges) live in on-demand `ExtrasRec` / `GraphRec` side tables. Each active

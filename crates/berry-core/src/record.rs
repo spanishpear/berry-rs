@@ -3,7 +3,7 @@
 //! All parsed lockfile data is stored in contiguous struct-of-arrays tables
 //! ([`crate::table`]) using 32-bit byte offsets, byte lengths, and segment-local
 //! row indices rather than heap-allocated strings or maps. Hot entry fields stay
-//! within a single 64-byte cache line ([`EntryRec`]), while infrequently
+//! in one compact row ([`EntryRec`], 56 bytes), while infrequently
 //! populated fields live in on-demand side tables ([`ExtrasRec`], [`GraphRec`]).
 
 use crate::ident::Descriptor;
@@ -459,7 +459,8 @@ impl EntryFlags {
   }
 }
 
-/// Hot per-entry record (48 bytes, fitting within one 64-byte cache line).
+/// Hot per-entry record (56 bytes, 4-byte aligned: rows are packed, so some
+/// straddle a 64-byte cache line).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryRec {
   pub descs: RowRange,
@@ -467,6 +468,7 @@ pub struct EntryRec {
   pub version: Span,
   pub resolution: Span,
   pub checksum: Span,
+  pub integrity: Span,
   pub extras: ExtrasIdx,
   pub flags: EntryFlags,
 }
@@ -484,6 +486,7 @@ impl EntryRec {
       version: Span::NONE,
       resolution: Span::NONE,
       checksum: Span::NONE,
+      integrity: Span::NONE,
       extras: ExtrasIdx::NONE,
       flags: EntryFlags(0),
     }

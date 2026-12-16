@@ -324,6 +324,7 @@ fn walk(lockfile: &Lockfile<'_>) -> usize {
     acc += e.version().map_or(0, str::len) + e.resolution().map_or(0, str::len);
     acc += e.resolution_locator().map_or(0, |l| l.reference().len());
     acc += e.checksum().map_or(0, str::len) + e.conditions().map_or(0, str::len);
+    acc += e.integrity().map_or(0, str::len);
     acc += e.language_name().len() + e.link_type() as usize;
     for d in e.dependencies().iter().chain(e.peer_dependencies().iter()) {
       acc += d.ident().name().len() + d.range().len();

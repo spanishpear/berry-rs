@@ -9,8 +9,9 @@
 //!   `berry`: Yarn never writes those blocks), every entry's descriptors
 //!   (ident, raw range, protocol classification, selector) and every package
 //!   field (version, resolution, resolution locator, language name, link
-//!   type, checksum, conditions, all dependency lists, all meta lists, bin
-//!   list), plus embedded graph fields and compact metadata.
+//!   type, checksum, integrity (only when present), conditions, all
+//!   dependency lists, all meta lists, bin list), plus embedded graph fields
+//!   and compact metadata.
 //! * Key/value lists are printed with berry 0.6's map semantics (one item per
 //!   key, the last one written) sorted by key; entry and descriptor order
 //!   (which is semantic) is preserved as parsed.
@@ -18,7 +19,7 @@
 //!   unambiguous (e.g. trailing spaces or `\r` are visible).
 
 /// Version tag of the dump format; bump when the layout changes.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 use berry::{Descriptor, EntryView, Ident, Lockfile};
 use std::io::{self, Write};
@@ -143,6 +144,11 @@ pub fn write(out: &mut impl Write, lockfile: &Lockfile<'_>) -> io::Result<()> {
     writeln!(out, "  language_name: {:?}", e.language_name())?;
     writeln!(out, "  link_type: {:?}", e.link_type())?;
     writeln!(out, "  checksum: {}", opt_str(e.checksum()))?;
+    // Only when present, so dumps of lockfiles without the field stay
+    // byte-identical to dumps from parsers that predate it.
+    if let Some(integrity) = e.integrity() {
+      writeln!(out, "  integrity: {integrity:?}")?;
+    }
     writeln!(out, "  conditions: {}", opt_str(e.conditions()))?;
 
     let deps = last_wins_sorted(e.dependencies().iter(), Descriptor::ident);
@@ -220,6 +226,7 @@ __metadata:
     zed: bin/zed.js
     abe: bin/abe.js
   checksum: 10/deadbeef
+  integrity: sha512-q+Z/9w==
   conditions: os=darwin & cpu=arm64
   languageName: node
   linkType: hard
@@ -251,6 +258,7 @@ __metadata:
       "language_name: \"node\"",
       "link_type: Hard",
       "checksum: \"10/deadbeef\"",
+      "integrity: \"sha512-q+Z/9w==\"",
       "conditions: \"os=darwin & cpu=arm64\"",
       "scope=<none> name=\"zeta\" => scope=<none> name=\"zeta\" range=\"npm:^1.0.0\"",
       "scope=<none> name=\"react\" => scope=<none> name=\"react\" range=\"^18.0.0\" protocol_str=<none> protocol=Unknown selector=\"^18.0.0\"",

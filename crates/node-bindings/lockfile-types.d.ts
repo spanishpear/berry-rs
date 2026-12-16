@@ -11,6 +11,7 @@ export interface LockfilePackage {
 	version?: string
 	resolution?: string
 	checksum?: string
+	integrity?: string
 	conditions?: string
 	languageName?: string
 	linkType?: 'hard' | 'soft'

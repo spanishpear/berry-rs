@@ -109,6 +109,7 @@ fn package(fields: &mut Fields<'_>, entry: EntryView<'_>, input: Option<&str>) -
     ("version", entry.version()),
     ("resolution", entry.resolution()),
     ("checksum", entry.checksum()),
+    ("integrity", entry.integrity()),
   ] {
     if let Some(value) = value {
       fields.string(key, value)?;
