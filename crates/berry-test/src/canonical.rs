@@ -143,6 +143,11 @@ pub fn write(out: &mut impl Write, lockfile: &Lockfile<'_>) -> io::Result<()> {
     writeln!(out, "  language_name: {:?}", e.language_name())?;
     writeln!(out, "  link_type: {:?}", e.link_type())?;
     writeln!(out, "  checksum: {}", opt_str(e.checksum()))?;
+    // Only when present, so dumps of lockfiles without the field stay
+    // byte-identical to dumps from parsers that predate it.
+    if let Some(integrity) = e.integrity() {
+      writeln!(out, "  integrity: {integrity:?}")?;
+    }
     writeln!(out, "  conditions: {}", opt_str(e.conditions()))?;
 
     let deps = last_wins_sorted(e.dependencies().iter(), Descriptor::ident);

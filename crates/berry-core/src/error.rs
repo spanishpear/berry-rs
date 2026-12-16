@@ -15,7 +15,7 @@ use std::fmt;
 pub enum ErrorKind {
   /// A package property `key: value` whose key is not a known simple property
   /// (`version`, `resolution`, `languageName`, `linkType`, `checksum`,
-  /// `conditions`). The offset points at the key.
+  /// `integrity`, `conditions`). The offset points at the key.
   UnknownProperty,
   /// `linkType` with a value other than exactly `hard` or `soft`. The offset
   /// points at the `linkType` key.

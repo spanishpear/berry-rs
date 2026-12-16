@@ -117,7 +117,8 @@ pub fn same_lockfile(a: &berry::Lockfile<'_>, b: &berry::Lockfile<'_>) -> Result
     let same = x.descriptors().iter().eq(y.descriptors().iter())
       && (x.version(), x.resolution(), x.checksum(), x.conditions())
         == (y.version(), y.resolution(), y.checksum(), y.conditions())
-      && (x.language_name(), x.link_type()) == (y.language_name(), y.link_type())
+      && (x.integrity(), x.language_name(), x.link_type())
+        == (y.integrity(), y.language_name(), y.link_type())
       && x.dependencies().iter().eq(y.dependencies().iter())
       && x
         .peer_dependencies()

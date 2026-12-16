@@ -221,6 +221,15 @@ impl<'l> EntryView<'l> {
     self.rec.checksum.opt(self.src)
   }
 
+  /// `integrity` (raw value): the npm `dist.integrity` SRI string of the
+  /// fetched tarball, e.g. `sha512-<base64>`. Written by Yarn forks that
+  /// record tarball hashes; absent in stock Yarn lockfiles.
+  #[inline]
+  #[must_use]
+  pub fn integrity(&self) -> Option<&'l str> {
+    self.rec.integrity.opt(self.src)
+  }
+
   /// `conditions` (raw value).
   #[inline]
   #[must_use]
@@ -300,6 +309,7 @@ impl fmt::Debug for EntryView<'_> {
       .field("language_name", &self.language_name())
       .field("link_type", &self.link_type())
       .field("checksum", &self.checksum())
+      .field("integrity", &self.integrity())
       .field("conditions", &self.conditions())
       .field("dependencies", &self.dependencies())
       .field("peer_dependencies", &self.peer_dependencies())

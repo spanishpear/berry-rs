@@ -123,6 +123,7 @@ enum Key {
   LanguageName,
   LinkType,
   Checksum,
+  Integrity,
   Conditions,
   Dependencies,
   PeerDependencies,
@@ -156,6 +157,7 @@ fn known_key(b: &[u8], k0: usize) -> Option<(Key, usize)> {
     b'r' => (b"resolution:", Key::Resolution),
     b'c' if rest.get(1) == Some(&b'h') => (b"checksum:", Key::Checksum),
     b'c' => (b"conditions:", Key::Conditions),
+    b'i' => (b"integrity:", Key::Integrity),
     b'l' if rest.get(1) == Some(&b'a') => (b"languageName:", Key::LanguageName),
     b'l' => (b"linkType:", Key::LinkType),
     b'd' => match rest.get(12) {
@@ -303,6 +305,7 @@ fn scalar_property(
       }
     },
     Key::Checksum => scalars.rec.checksum = Span::new(v, le),
+    Key::Integrity => scalars.rec.integrity = Span::new(v, le),
     Key::Conditions => scalars.conditions = Span::new(v, le),
     Key::LinkType => match &b[v..le] {
       b"hard" => scalars.rec.flags.set_link_soft(false),
@@ -557,6 +560,25 @@ mod tests {
   }
 
   #[test]
+  fn integrity_is_a_hot_scalar_independent_of_checksum() {
+    let lf = parse(
+      "a@npm:1:\n  version: 1\n  checksum: 10/ab\n  integrity: sha512-q+Z/9w==\n  languageName: node\n  linkType: hard\n\n\
+       b@npm:1:\n  integrity: sha512-x\n\n\
+       c@npm:1:\n  checksum: 10/cd\n",
+    )
+    .unwrap();
+    assert_eq!((lf.len(), lf.remaining()), (3, ""));
+    let [a, b, c] = [0, 1, 2].map(|i| lf.entry(i).unwrap());
+    assert_eq!(
+      (a.checksum(), a.integrity()),
+      (Some("10/ab"), Some("sha512-q+Z/9w=="))
+    );
+    assert_eq!((b.checksum(), b.integrity()), (None, Some("sha512-x")));
+    assert_eq!((c.checksum(), c.integrity()), (Some("10/cd"), None));
+    assert!(format!("{a:?}").contains(r#"integrity: Some("sha512-q+Z/9w==")"#));
+  }
+
+  #[test]
   fn preamble_errors() {
     assert_eq!(
       crate::parse("").unwrap_err().kind(),
@@ -690,6 +712,7 @@ mod tests {
       ("virtuals:\n", Key::Virtuals, 8),
       ("resolution: x", Key::Resolution, 10),
       ("checksum: x", Key::Checksum, 8),
+      ("integrity: x", Key::Integrity, 9),
       ("conditions: x", Key::Conditions, 10),
       ("languageName: node", Key::LanguageName, 12),
       ("linkType: hard", Key::LinkType, 8),
@@ -722,7 +745,7 @@ mod tests {
 
   #[test]
   fn hot_cold_entry_record_and_language_variants() {
-    assert_eq!(size_of::<EntryRec>(), 48);
+    assert_eq!(size_of::<EntryRec>(), 56);
     let lf = parse(
       "a@1:\n  version: 1\n\n\
        b@1:\n  languageName: python\n  languageName: node\n\n\

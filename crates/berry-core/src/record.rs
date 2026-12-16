@@ -459,7 +459,7 @@ impl EntryFlags {
   }
 }
 
-/// Hot per-entry record (48 bytes, fitting within one 64-byte cache line).
+/// Hot per-entry record (56 bytes, fitting within one 64-byte cache line).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryRec {
   pub descs: RowRange,
@@ -467,6 +467,7 @@ pub struct EntryRec {
   pub version: Span,
   pub resolution: Span,
   pub checksum: Span,
+  pub integrity: Span,
   pub extras: ExtrasIdx,
   pub flags: EntryFlags,
 }
@@ -484,6 +485,7 @@ impl EntryRec {
       version: Span::NONE,
       resolution: Span::NONE,
       checksum: Span::NONE,
+      integrity: Span::NONE,
       extras: ExtrasIdx::NONE,
       flags: EntryFlags(0),
     }
