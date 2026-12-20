@@ -79,12 +79,13 @@ pub use graph::{
 };
 #[doc(inline)]
 pub use ident::{
-  Descriptor, Ident, Locator, NpmAlias, OwnedPatchLayer, Patch, PatchChain, PatchParam, PatchSpec,
-  Protocol, Range, Reference, ResolutionView, SyntaxError, SyntaxErrorKind, Virtual,
-  WorkspaceSelector,
+  Descriptor, Ident, Locator, NpmAlias, OwnedPatchLayer, Patch, PatchBase, PatchBaseBytes,
+  PatchChain, PatchDescriptor, PatchParam, PatchSpec, PatchSpecs, Protocol, Range, Reference,
+  ResolutionView, SyntaxError, SyntaxErrorKind, Virtual, WorkspaceSelector, package_name_from_key,
+  percent_decode, percent_decode_query,
 };
 #[doc(inline)]
-pub use index::{Duplicate, DuplicatePolicy, Index};
+pub use index::{Duplicate, DuplicatePolicy, Index, IndexOptions, OwnedIndex};
 #[doc(inline)]
 pub use lockfile::{Buffers, Entries, Lockfile, Metadata, ParEntries};
 #[doc(inline)]
@@ -95,7 +96,10 @@ pub use options::{
 #[doc(inline)]
 pub use record::{EntryId, MetadataBlock, SourceSpan};
 #[doc(inline)]
-pub use report::{Diagnostic, DiagnosticKind, MAX_DIAGNOSTICS, PartialLockfile, Report};
+pub use report::{
+  Diagnostic, DiagnosticKind, MAX_DIAGNOSTICS, PartialLockfile, Report, StrictError,
+  StrictFileError,
+};
 #[doc(inline)]
 pub use view::{
   BinIter, Bins, Dependencies, DependenciesMeta, DependencyIter, DependencyLookup, DependencyMeta,

@@ -6,11 +6,19 @@
 //! percent-decoded patch components allocate when `%` escapes are present.
 
 mod patch;
+mod patch_base;
+mod percent;
 mod reference;
 
-pub use patch::{MAX_PATCH_DEPTH, OwnedPatchLayer, Patch, PatchChain, PatchParam, PatchSpec};
+pub use patch::{
+  MAX_PATCH_DEPTH, OwnedPatchLayer, Patch, PatchChain, PatchDescriptor, PatchParam, PatchSpec,
+  PatchSpecs, package_name_from_key,
+};
+pub use patch_base::{PatchBase, PatchBaseBytes};
+pub use percent::{percent_decode, percent_decode_query};
 pub use reference::{MAX_VIRTUAL_DEPTH, NpmAlias, Reference, Virtual, WorkspaceSelector};
 
+use crate::graph::WorkspacePath;
 use crate::record::{ByteLen, MAX_INPUT_LEN, ResProto};
 use std::cmp::Ordering;
 use std::fmt;
@@ -123,19 +131,27 @@ pub fn split_name(full: &str) -> (Option<&str>, &str) {
 }
 
 /// Validate a single package ident segment (scope body or package name).
+///
+/// Rejects empty segments, `.` and `..`, ASCII control/whitespace/delimiter
+/// bytes, and non-ASCII Unicode whitespace or C1 control characters
+/// (`0x80..=0x9F`). Uses a single-pass ASCII fast path.
 #[inline]
 fn is_valid_ident_segment(seg: &str) -> bool {
-  if seg.is_empty() {
+  let bytes = seg.as_bytes();
+  if bytes.is_empty() || bytes == b"." || bytes == b".." {
     return false;
   }
-  let mut has_non_ascii = false;
-  for &b in seg.as_bytes() {
+  let mut non_ascii = 0u8;
+  for &b in bytes {
     if b <= 0x20 || b == 0x7F || matches!(b, b'@' | b'/' | b':' | b'#' | b'\\') {
       return false;
     }
-    has_non_ascii |= b >= 0x80;
+    non_ascii |= b;
   }
-  !has_non_ascii || !seg.chars().any(char::is_whitespace)
+  if non_ascii < 0x80 {
+    return true;
+  }
+  !seg.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// A package name as written in the lockfile: `@scope/name` or `name`.
@@ -157,6 +173,7 @@ impl<'a> Ident<'a> {
   }
 
   /// Strictly parse and validate a package ident (`@scope/name` or `name`).
+  #[inline]
   pub fn parse(raw: &'a str) -> Result<Self, SyntaxError> {
     if raw.is_empty() {
       return Err(SyntaxError::new(SyntaxErrorKind::EmptyIdent, 0));
@@ -353,11 +370,13 @@ impl<'a> Range<'a> {
   }
 
   /// If protocol is workspace and the selector names a directory path (never
-  /// `workspace:^` or another semver range), returns the relative workspace path.
+  /// `workspace:^` or another semver range), returns the validated
+  /// [`WorkspacePath`].
+  #[inline]
   #[must_use]
-  pub fn as_workspace_path(&self) -> Option<&'a str> {
+  pub fn workspace_path(&self) -> Option<WorkspacePath<'a>> {
     match self.workspace_selector()? {
-      WorkspaceSelector::Path(path) => Some(path.as_str()),
+      WorkspaceSelector::Path(path) => Some(path),
       WorkspaceSelector::Range(_) => None,
     }
   }
@@ -644,6 +663,7 @@ impl<'a> Locator<'a> {
   /// Leniently split a `resolution` value (quotes already stripped) into a
   /// locator at the first `@` (or after `/` for scoped names), trimming
   /// leading `@`s from the reference. Prefer [`Self::parse`] for strict validation.
+  #[inline]
   #[must_use]
   pub fn from_resolution(raw: &'a str) -> Option<Self> {
     let b = raw.as_bytes();
@@ -722,6 +742,18 @@ impl<'s> ResolutionView<'s> {
   #[inline]
   pub fn locator(self) -> Result<Locator<'s>, SyntaxError> {
     Locator::parse(self.raw)
+  }
+
+  /// Fast unchecked split of this already-parsed lockfile resolution into a
+  /// [`Locator`] without re-validating every byte of the package ident.
+  ///
+  /// Use this when walking entries in hot paths (such as dependency resolution
+  /// or protocol classification); prefer [`Self::locator`] when strict Yarn
+  /// syntax validation is required.
+  #[inline]
+  #[must_use]
+  pub fn locator_unchecked(self) -> Option<Locator<'s>> {
+    Locator::from_resolution(self.raw)
   }
 
   /// Return the effective [`Protocol`] hint for this resolution, unwrapping
@@ -882,7 +914,7 @@ mod tests {
       ws_range.workspace_selector(),
       Some(WorkspaceSelector::Range("^"))
     );
-    assert_eq!(Range::from_raw("workspace:^").as_workspace_path(), None);
+    assert_eq!(Range::from_raw("workspace:^").workspace_path(), None);
 
     let ws_path = Reference::new("workspace:packages/app");
     assert_eq!(
@@ -936,9 +968,9 @@ mod tests {
     // decode '+' only in ::params; retain duplicates, flags, raw hash text, ordered specs.
     let raw = "patch:is-odd@npm%3A3.0.1#optional!./a+1.patch%26./b.patch::version=3.0.1&hash=abc%2B123&flag&k=a+b&k=c";
     let patch = Reference::new(raw).patch().unwrap().unwrap();
-    assert_eq!(patch.source, "is-odd@npm:3.0.1");
+    assert_eq!(patch.source(), "is-odd@npm:3.0.1");
     // '+' in selector is NOT decoded as space; '%26' IS decoded to '&' before splitting specs.
-    assert_eq!(patch.selector, "optional!./a+1.patch&./b.patch");
+    assert_eq!(patch.selector(), "optional!./a+1.patch&./b.patch");
     assert_eq!(patch.raw_hash(), Some("abc%2B123"));
 
     let specs: Vec<_> = patch.specs().collect();

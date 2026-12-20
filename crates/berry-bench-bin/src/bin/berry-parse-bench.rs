@@ -332,7 +332,7 @@ fn walk(lockfile: &Lockfile<'_>) -> usize {
     acc += e.version().map_or(0, str::len) + e.resolution().map_or(0, |r| r.raw().len());
     acc += e
       .resolution()
-      .and_then(|r| r.locator().ok())
+      .and_then(berry::ResolutionView::locator_unchecked)
       .map_or(0, |l| l.reference_str().len());
     acc += e.checksum().map_or(0, str::len) + e.conditions().map_or(0, str::len);
     acc += e.integrity().map_or(0, str::len);

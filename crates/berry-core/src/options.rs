@@ -4,7 +4,7 @@ use crate::error::{Error, ErrorKind};
 use crate::file::FileError;
 use crate::lockfile::{Buffers, Lockfile, Metadata, Source};
 use crate::pipeline::Plan;
-use crate::report::{Report, inspect_lockfile};
+use crate::report::{Report, StrictError, StrictFileError, inspect_lockfile};
 use crate::{file, scan};
 use std::fmt;
 use std::num::NonZeroU8;
@@ -438,6 +438,91 @@ impl ParseOptions {
     buffers: &mut Buffers,
   ) -> Result<Report<'static>, FileError> {
     self.parse_file_with(path, buffers).map(inspect_lockfile)
+  }
+
+  /// Parse borrowed UTF-8 lockfile text and require strict completeness (zero
+  /// unparsed trailing text and zero duplicate `__metadata:` blocks).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`StrictError::Parse`] on fatal syntax/header errors, or
+  /// [`StrictError::Incomplete`] carrying the diagnostic [`Report`] if any
+  /// trailing text or duplicate `__metadata:` block was encountered.
+  pub fn parse_strict<'a>(&self, src: &'a str) -> Result<Lockfile<'a>, StrictError<'a>> {
+    self.parse_strict_with(src, &mut Buffers::new())
+  }
+
+  /// [`Self::parse_strict`] reusing storage in `buffers`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`StrictError`] under the same conditions as [`Self::parse_strict`].
+  pub fn parse_strict_with<'a>(
+    &self,
+    src: &'a str,
+    buffers: &mut Buffers,
+  ) -> Result<Lockfile<'a>, StrictError<'a>> {
+    self
+      .inspect_with(src, buffers)?
+      .require_complete()
+      .map_err(StrictError::Incomplete)
+  }
+
+  /// Validate UTF-8 bytes, parse, and require strict completeness.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`StrictError::Parse`] on UTF-8 or fatal parse errors, or
+  /// [`StrictError::Incomplete`] if trailing text or duplicate metadata blocks
+  /// were encountered.
+  pub fn parse_bytes_strict<'a>(&self, src: &'a [u8]) -> Result<Lockfile<'a>, StrictError<'a>> {
+    self.parse_bytes_strict_with(src, &mut Buffers::new())
+  }
+
+  /// [`Self::parse_bytes_strict`] reusing storage in `buffers`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`StrictError`] under the same conditions as [`Self::parse_bytes_strict`].
+  pub fn parse_bytes_strict_with<'a>(
+    &self,
+    src: &'a [u8],
+    buffers: &mut Buffers,
+  ) -> Result<Lockfile<'a>, StrictError<'a>> {
+    self
+      .inspect_bytes_with(src, buffers)?
+      .require_complete()
+      .map_err(StrictError::Incomplete)
+  }
+
+  /// Map or read a file, parse, and require strict completeness.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`StrictFileError::File`] on filesystem, UTF-8, or fatal parse
+  /// errors, or [`StrictFileError::Incomplete`] if trailing text or duplicate
+  /// metadata blocks were encountered.
+  pub fn parse_file_strict(
+    &self,
+    path: impl AsRef<Path>,
+  ) -> Result<Lockfile<'static>, StrictFileError> {
+    self.parse_file_strict_with(path, &mut Buffers::new())
+  }
+
+  /// [`Self::parse_file_strict`] reusing storage in `buffers`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`StrictFileError`] under the same conditions as [`Self::parse_file_strict`].
+  pub fn parse_file_strict_with(
+    &self,
+    path: impl AsRef<Path>,
+    buffers: &mut Buffers,
+  ) -> Result<Lockfile<'static>, StrictFileError> {
+    self
+      .inspect_file_with(path, buffers)?
+      .require_complete()
+      .map_err(StrictFileError::Incomplete)
   }
 
   /// Inspect a complete metadata prefix without parsing any entries.

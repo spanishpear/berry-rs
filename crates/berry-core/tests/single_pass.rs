@@ -427,7 +427,7 @@ fn berry_owned_grammar_references_aliases_and_lazy_patches() {
   // - retain duplicate params, bare flags, raw hash text, ordered specs
   let patch_raw = "patch:foo%2Bbar@npm%3A1.0.0#./a%2Bb.patch%26~/.yarn/patches/c.patch::version=1+2&hash=abc&flag&hash=def";
   let patch = Patch::parse(patch_raw).unwrap();
-  assert_eq!(patch.source.as_ref(), "foo+bar@npm:1.0.0");
+  assert_eq!(patch.source().as_ref(), "foo+bar@npm:1.0.0");
   assert_eq!(patch.raw_hash(), Some("abc"));
 
   let specs: Vec<_> = patch.specs().collect();
@@ -453,7 +453,8 @@ fn berry_owned_grammar_references_aliases_and_lazy_patches() {
     Locator::parse("foo@patch:foo@virtual%3Adeadbeef%23npm%3A1.0.0#./outer.patch::version=1.0.0")
       .unwrap();
   let outer_patch = nested_loc.reference().patch().unwrap().unwrap();
-  let inner_loc = outer_patch.source_locator().unwrap();
+  let inner_source = outer_patch.source();
+  let inner_loc = Locator::parse(&inner_source).unwrap();
   assert_eq!(inner_loc.ident(), Ident::parse("foo").unwrap());
   let virt = inner_loc.reference().virtual_layer().unwrap().unwrap();
   assert_eq!(virt.id, "deadbeef");
@@ -510,4 +511,301 @@ fn intra_entry_duplicate_descriptor_is_deduplicated_in_keep_all_and_indented_tai
   let tail = report.tail.expect("indented junk must produce tail span");
   assert_eq!(tail.start() as usize, entry_end);
   assert_eq!(tail.end(), indented_tail.len());
+}
+
+#[test]
+fn ident_parse_rejects_dot_segments_and_non_ascii_whitespace_and_c1_controls() {
+  use berry::SyntaxErrorKind;
+  for bad in [
+    ".",
+    "..",
+    "@scope/.",
+    "@scope/..",
+    "@./pkg",
+    "@../pkg",
+    "pkg\u{00A0}name",
+    "pkg\u{3000}name",
+    "pkg\u{0080}name",
+    "pkg\u{0085}name",
+    "pkg\u{009F}name",
+    "@sc\u{009F}ope/pkg",
+  ] {
+    assert_eq!(
+      Ident::parse(bad).unwrap_err().kind(),
+      SyntaxErrorKind::InvalidIdent,
+      "expected InvalidIdent for {bad:?}"
+    );
+  }
+  assert!(Ident::parse("caf\u{00E9}").is_ok());
+  assert!(Ident::parse("@caf\u{00E9}/pkg-1.2_3").is_ok());
+}
+
+#[test]
+fn range_workspace_path_and_unchecked_resolution_locator() {
+  use berry::{Range, ResolutionView};
+  assert_eq!(
+    Range::from_raw("workspace:packages/app")
+      .workspace_path()
+      .map(berry::WorkspacePath::as_str),
+    Some("packages/app")
+  );
+  assert_eq!(
+    Range::from_raw("workspace:.")
+      .workspace_path()
+      .map(berry::WorkspacePath::as_str),
+    Some(".")
+  );
+  for non_path in ["workspace:^", "workspace:*", "workspace:~", "npm:1.0.0"] {
+    assert_eq!(Range::from_raw(non_path).workspace_path(), None);
+  }
+
+  let res = ResolutionView::new("@scope/pkg@npm:1.2.3");
+  let fast = res.locator_unchecked().unwrap();
+  assert_eq!(fast.ident().as_str(), "@scope/pkg");
+  assert_eq!(fast.reference_str(), "npm:1.2.3");
+  assert_eq!(ResolutionView::new("no-at").locator_unchecked(), None);
+}
+
+#[test]
+fn parse_strict_variants_enforce_completeness_and_file_errors() {
+  let valid = doc("\"a@npm:1\":\n  version: 1\n");
+  let lf = ParseOptions::standard().parse_strict(&valid).unwrap();
+  assert_eq!(lf.len(), 1);
+
+  let lf_bytes = ParseOptions::standard()
+    .parse_bytes_strict(valid.as_bytes())
+    .unwrap();
+  assert_eq!(lf_bytes.len(), 1);
+
+  let with_tail = doc("\"a@npm:1\":\n  version: 1\n\nnot an entry\n");
+  assert!(matches!(
+    ParseOptions::standard().parse_strict(&with_tail),
+    Err(berry::StrictError::Incomplete(_))
+  ));
+  assert!(matches!(
+    ParseOptions::standard().parse_bytes_strict(b"\xFF\xFE"),
+    Err(berry::StrictError::Parse(_))
+  ));
+
+  let tmp = std::env::temp_dir().join("berry-strict-file-test.yarn.lock");
+  std::fs::write(&tmp, &valid).unwrap();
+  let file_lf = ParseOptions::standard().parse_file_strict(&tmp).unwrap();
+  assert_eq!(file_lf.len(), 1);
+
+  std::fs::write(&tmp, &with_tail).unwrap();
+  assert!(matches!(
+    ParseOptions::standard().parse_file_strict(&tmp),
+    Err(berry::StrictFileError::Incomplete(_))
+  ));
+  drop(std::fs::remove_file(&tmp));
+}
+
+#[test]
+fn lazy_patch_polish_and_streaming_patch_base() {
+  use berry::PatchBase;
+  use std::collections::hash_map::DefaultHasher;
+  use std::hash::{Hash, Hasher};
+
+  // Empty hash= is filtered out; subsequent non-empty hash= is returned.
+  let p_empty = Patch::parse("patch:foo@npm%3A1.0.0#./a.patch::hash=").unwrap();
+  assert_eq!(p_empty.raw_hash(), None);
+  let p_second = Patch::parse("patch:foo@npm%3A1.0.0#./a.patch::hash=&hash=deadbeef").unwrap();
+  assert_eq!(p_second.raw_hash(), Some("deadbeef"));
+
+  // Multi-flag `!` prefix stripping via rsplit_once('!').
+  let p_flags =
+    Patch::parse("patch:foo@npm%3A1.0.0#optional!foo!./a.patch&bar!optional!./b.patch&x!./c.patch")
+      .unwrap();
+  let specs: Vec<_> = p_flags.specs().collect();
+  assert_eq!(specs.len(), 3);
+  assert_eq!(specs[0].flags.as_deref(), Some("optional!foo"));
+  assert!(specs[0].optional);
+  assert_eq!(specs[0].target, "./a.patch");
+  assert_eq!(specs[1].flags.as_deref(), Some("bar!optional"));
+  assert!(specs[1].optional);
+  assert_eq!(specs[1].target, "./b.patch");
+  assert_eq!(specs[2].flags.as_deref(), Some("x"));
+  assert!(!specs[2].optional);
+  assert_eq!(specs[2].target, "./c.patch");
+
+  // Streaming PatchBase: strips %3A%3A / :: / mixed archive bindings, rejects NUL.
+  let b1 = PatchBase::parse("pkg@npm%3A1.0.0%3A%3A__archiveUrl=https%3A%2F%2Fex.com").unwrap();
+  let b2 = PatchBase::parse("pkg@npm:1.0.0::hash=abc").unwrap();
+  assert_eq!(b1, b2);
+  assert!(b1.eq_str("pkg@npm:1.0.0"));
+  assert!(b1.starts_with("pkg@npm:"));
+  assert_eq!(b1.to_string(), "pkg@npm:1.0.0");
+  assert_eq!(b1.raw_bindings(), Some("__archiveUrl=https%3A%2F%2Fex.com"));
+  assert_eq!(b1.bytes().len(), "pkg@npm:1.0.0".len());
+
+  let mut h1 = DefaultHasher::new();
+  b1.hash(&mut h1);
+  let mut h2 = DefaultHasher::new();
+  b2.hash(&mut h2);
+  assert_eq!(h1.finish(), h2.finish());
+
+  // Mixed encoding for archive bindings (`:%3a` and `%3A:`).
+  let b_mixed = PatchBase::parse("pkg@npm%3a1.0.0:%3aextra=1").unwrap();
+  assert!(b_mixed.eq_str("pkg@npm:1.0.0"));
+  assert_eq!(b_mixed.raw_bindings(), Some("extra=1"));
+
+  // Multi-byte UTF-8 in PatchBase streams and displays cleanly.
+  let b_utf8 = PatchBase::parse("caf%C3%A9@npm%3A1.0.0").unwrap();
+  assert!(b_utf8.eq_str("caf\u{00E9}@npm:1.0.0"));
+  assert_eq!(b_utf8.to_string(), "caf\u{00E9}@npm:1.0.0");
+
+  // NUL bytes (\0 and %00) and empty bases are rejected.
+  assert!(PatchBase::parse("pkg%00@npm:1.0.0").is_err());
+  assert!(PatchBase::parse("pkg\0@npm:1.0.0").is_err());
+  assert!(PatchBase::parse("%3A%3Aonly-bindings").is_err());
+  assert!(PatchBase::parse("pkg%C0%AF@npm:1.0.0").is_err());
+}
+
+#[test]
+fn patch_descriptor_package_name_from_key_and_percent_decode() {
+  use berry::{
+    PatchBase, PatchDescriptor, package_name_from_key, percent_decode, percent_decode_query,
+  };
+  use std::borrow::Cow;
+
+  // PatchDescriptor: nested unhashed patch:patch:... & npm_marker_is_encoded.
+  let pd = PatchDescriptor::parse("patch:patch:pkg@npm%3A1.0.0#./fix.patch::hash=abc").unwrap();
+  assert_eq!(pd.nesting_depth(), 2);
+  assert!(pd.npm_marker_is_encoded());
+  assert_eq!(pd.raw_source(), "pkg@npm%3A1.0.0");
+  assert_eq!(pd.raw_selector(), "./fix.patch");
+  assert_eq!(pd.raw_hash(), Some("abc"));
+  assert!(pd.base().unwrap().eq_str("pkg@npm:1.0.0"));
+
+  let pd_plain = PatchDescriptor::parse("patch:pkg@npm:1.0.0#./fix.patch").unwrap();
+  assert_eq!(pd_plain.nesting_depth(), 1);
+  assert!(!pd_plain.npm_marker_is_encoded());
+
+  // Non-npm protocol with `npm%3A` inside its path must NOT false-positive.
+  let pd_file = PatchDescriptor::parse("patch:pkg@file:my-npm%3Ahost#./fix.patch").unwrap();
+  assert!(!pd_file.npm_marker_is_encoded());
+  let pd_scoped_enc =
+    PatchDescriptor::parse("patch:%40scope%2Fpkg%40npm%3A1.0.0#./fix.patch").unwrap();
+  assert!(pd_scoped_enc.npm_marker_is_encoded());
+
+  // Literal base followed by encoded `%3A%3A` delimiter has `has_escapes() == false`.
+  let b_lit = PatchBase::parse("pkg%3A%3Abindings").unwrap();
+  assert!(b_lit.eq_str("pkg"));
+  assert!(!b_lit.has_escapes());
+
+  // Error offset parity between percent_decode and Patch::parse on `%FF%ZZ`.
+  assert_eq!(percent_decode("%FF%ZZ").unwrap_err().offset(), 0);
+  assert_eq!(
+    Patch::parse("patch:%FF%ZZ#./a.patch").unwrap_err().offset(),
+    6
+  );
+  assert_eq!(percent_decode("%E2A%ZZ").unwrap_err().offset(), 0);
+  assert_eq!(
+    Patch::parse("patch:%E2A%ZZ#./a.patch")
+      .unwrap_err()
+      .offset(),
+    6
+  );
+  assert!(Patch::parse("patch:pkg@npm%3A1.0.0#optional!").is_err());
+  assert!(Patch::parse("patch:pkg@npm%3A1.0.0#./a.patch&optional!").is_err());
+
+  // package_name_from_key.
+  assert_eq!(
+    package_name_from_key("node_modules/@scope/pkg").map(|i| i.as_str()),
+    Some("@scope/pkg")
+  );
+  assert_eq!(
+    package_name_from_key("a/b/node_modules/@scope/pkg/sub/file.js").map(|i| i.as_str()),
+    Some("@scope/pkg")
+  );
+  assert_eq!(
+    package_name_from_key("node_modules/lodash").map(|i| i.as_str()),
+    Some("lodash")
+  );
+  assert_eq!(
+    package_name_from_key("@scope/pkg").map(|i| i.as_str()),
+    Some("@scope/pkg")
+  );
+  assert_eq!(package_name_from_key("node_modules/"), None);
+  assert_eq!(package_name_from_key("node_modules/.."), None);
+  assert_eq!(package_name_from_key("node_modules/@scope"), None);
+
+  // Public percent_decode & percent_decode_query.
+  assert!(matches!(
+    percent_decode("plain+text").unwrap(),
+    Cow::Borrowed("plain+text")
+  ));
+  assert_eq!(percent_decode("a%2Bb%20c").unwrap(), "a+b c");
+  assert_eq!(percent_decode_query("a+b%2Bc").unwrap(), "a b+c");
+  assert!(matches!(
+    percent_decode_query("plain").unwrap(),
+    Cow::Borrowed("plain")
+  ));
+  assert_eq!(percent_decode("ok%ZZ").unwrap_err().offset(), 2);
+  assert_eq!(percent_decode("ok%FF").unwrap_err().offset(), 2);
+}
+
+#[test]
+fn owned_index_is_send_sync_static_and_supports_opt_in_tables() {
+  use berry::{IndexOptions, OwnedIndex};
+
+  fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+  assert_send_sync_static::<OwnedIndex>();
+
+  let src = doc(concat!(
+    "\"a@npm:^1.0.0, a@npm:^1.2.0\":\n  version: 1.2.0\n\n",
+    "\"@s/b@npm:^2.0.0\":\n  version: 2.0.0\n\n",
+    "\"a@npm:^3.0.0\":\n  version: 3.0.0\n",
+  ));
+  let tmp = std::env::temp_dir().join("berry-owned-index-test.yarn.lock");
+  std::fs::write(&tmp, &src).unwrap();
+
+  // Both tables enabled.
+  let lf = ParseOptions::standard().parse_file_strict(&tmp).unwrap();
+  let owned = lf.into_owned_index(IndexOptions::new()).unwrap();
+  assert_eq!(owned.len(), 3);
+  assert_eq!(owned.unique_idents(), 2);
+  assert_eq!(owned.unique_descriptors(), 4);
+  assert_eq!(
+    owned.entries_for_ident("a"),
+    &[EntryId::new(0), EntryId::new(2)]
+  );
+  assert_eq!(owned.entries_for_ident("@s/b"), &[EntryId::new(1)]);
+  assert_eq!(owned.entries_for_ident("missing"), &[]);
+  assert_eq!(
+    owned.get_descriptor("a", "npm:^1.2.0"),
+    Some(EntryId::new(0))
+  );
+  assert_eq!(
+    owned
+      .view_for_descriptor("@s/b", "npm:^2.0.0")
+      .and_then(|e| e.version()),
+    Some("2.0.0")
+  );
+
+  // Opt-in by_ident only (by_descriptor disabled -> 0 descriptor slots).
+  let lf2 = owned.into_lockfile();
+  let ident_only = lf2
+    .into_owned_index(IndexOptions::new().by_descriptor(false))
+    .unwrap();
+  assert_eq!(ident_only.unique_idents(), 2);
+  assert_eq!(ident_only.unique_descriptors(), 0);
+  assert_eq!(
+    ident_only.entries_for_ident("a"),
+    &[EntryId::new(0), EntryId::new(2)]
+  );
+  assert_eq!(ident_only.entries_for_descriptor("a", "npm:^1.2.0"), &[]);
+
+  // Duplicate policy error returns intact Lockfile<'static>.
+  let dup_src = doc("\"a@npm:1\":\n  version: 1\n\n\"a@npm:1\":\n  version: 1\n");
+  std::fs::write(&tmp, &dup_src).unwrap();
+  let lf_dup = ParseOptions::standard().parse_file_strict(&tmp).unwrap();
+  let (dup, recovered) = lf_dup
+    .into_owned_index(IndexOptions::new().duplicate_policy(DuplicatePolicy::RejectDescriptor))
+    .unwrap_err();
+  assert_eq!(dup.first, EntryId::new(0));
+  assert_eq!(dup.duplicate, EntryId::new(1));
+  assert_eq!(recovered.len(), 2);
+
+  drop(std::fs::remove_file(&tmp));
 }

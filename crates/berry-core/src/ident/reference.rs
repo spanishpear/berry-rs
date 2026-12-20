@@ -2,7 +2,7 @@
 
 use crate::derive::is_workspace_path;
 use crate::graph::{VirtualId, WorkspacePath};
-use crate::ident::{Ident, Patch, Protocol, SyntaxError, SyntaxErrorKind};
+use crate::ident::{Ident, Patch, PatchDescriptor, Protocol, SyntaxError, SyntaxErrorKind};
 use std::fmt;
 
 /// Maximum nesting depth for chained `virtual:` reference wrappers.
@@ -133,11 +133,10 @@ impl<'s> Reference<'s> {
   /// a `virtual:` reference is missing `#`, has an empty id, or has an empty inner reference.
   #[inline]
   pub fn virtual_layer(self) -> Result<Option<Virtual<'s>>, SyntaxError> {
-    if self.protocol() != Protocol::Virtual {
+    let Some(sel) = self.raw.strip_prefix("virtual:") else {
       return Ok(None);
-    }
+    };
     let prefix_len = "virtual:".len();
-    let sel = &self.raw[prefix_len..];
     let Some(hash) = memchr::memchr(b'#', sel.as_bytes()) else {
       return Err(SyntaxError::new(
         SyntaxErrorKind::InvalidVirtual,
@@ -160,6 +159,7 @@ impl<'s> Reference<'s> {
 
   /// Unwrap all leading `virtual:<id>#` layers (up to [`MAX_VIRTUAL_DEPTH`])
   /// and return the effective underlying reference.
+  #[inline]
   pub fn effective(self) -> Result<Self, SyntaxError> {
     let mut cur = self;
     for _ in 0..MAX_VIRTUAL_DEPTH {
@@ -168,7 +168,7 @@ impl<'s> Reference<'s> {
         None => return Ok(cur),
       }
     }
-    if cur.protocol() == Protocol::Virtual {
+    if cur.raw.starts_with("virtual:") {
       Err(SyntaxError::new(SyntaxErrorKind::InvalidVirtual, 0))
     } else {
       Ok(cur)
@@ -181,10 +181,9 @@ impl<'s> Reference<'s> {
   pub(crate) fn effective_protocol_hint(self) -> Protocol {
     let mut cur = self;
     for _ in 0..MAX_VIRTUAL_DEPTH {
-      if cur.protocol() != Protocol::Virtual {
+      let Some(sel) = cur.raw.strip_prefix("virtual:") else {
         return cur.protocol();
-      }
-      let sel = &cur.raw["virtual:".len()..];
+      };
       let Some(hash) = memchr::memchr(b'#', sel.as_bytes()) else {
         return Protocol::Virtual;
       };
@@ -220,12 +219,12 @@ impl<'s> Reference<'s> {
   ///
   /// Returns `Ok(None)` for non-`npm:` references and for ordinary non-aliased
   /// `npm:` version/range selectors (such as `npm:^1.2.3`).
+  #[inline]
   pub fn npm_alias(self) -> Result<Option<NpmAlias<'s>>, SyntaxError> {
-    if self.protocol() != Protocol::Npm {
+    let Some(sel) = self.raw.strip_prefix("npm:") else {
       return Ok(None);
-    }
+    };
     let prefix_len = "npm:".len();
-    let sel = &self.raw[prefix_len..];
     let b = sel.as_bytes();
     let at = if b.first() == Some(&b'@') {
       let Some(slash) = memchr::memchr(b'/', b) else {
@@ -259,18 +258,29 @@ impl<'s> Reference<'s> {
     }))
   }
 
-  /// Lazily parse a `patch:` reference into its percent-decoded source,
-  /// selector, and raw `::` parameter tail.
+  /// Lazily parse a `patch:` reference without allocating.
   ///
-  /// Returns `Ok(None)` when `self.protocol() != Protocol::Patch`. For
+  /// Returns `Ok(None)` when `self` does not begin with `patch:`. For
   /// virtual-wrapped patches (`virtual:id#patch:...`), call
   /// `self.effective()?.patch()`.
   #[inline]
   pub fn patch(self) -> Result<Option<Patch<'s>>, SyntaxError> {
-    if self.protocol() != Protocol::Patch {
+    if !self.raw.starts_with("patch:") {
       return Ok(None);
     }
     Patch::parse(self.raw).map(Some)
+  }
+
+  /// Lazily parse a `patch:` descriptor (including nested unhashed
+  /// `patch:patch:...` prefixes) without allocating.
+  ///
+  /// Returns `Ok(None)` when `self` does not begin with `patch:`.
+  #[inline]
+  pub fn patch_descriptor(self) -> Result<Option<PatchDescriptor<'s>>, SyntaxError> {
+    if !self.raw.starts_with("patch:") {
+      return Ok(None);
+    }
+    PatchDescriptor::parse(self.raw).map(Some)
   }
 }
 

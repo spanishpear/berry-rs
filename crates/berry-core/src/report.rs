@@ -4,6 +4,8 @@
 //! and stitch, so the hot scan loop remains unaffected and healthy lockfiles
 //! incur zero extra allocations.
 
+use crate::error::Error;
+use crate::file::FileError;
 use crate::lockfile::{Entries, Lockfile, Metadata};
 use crate::record::{EntryId, MetadataBlock, SourceSpan};
 use crate::view::EntryView;
@@ -331,5 +333,105 @@ pub fn inspect_lockfile(lockfile: Lockfile<'_>) -> Report<'_> {
     parsed: PartialLockfile::new(lockfile, extra_metadata),
     diagnostics,
     tail,
+  }
+}
+
+/// Error returned by strict parsing ([`crate::ParseOptions::parse_strict`] and
+/// [`crate::ParseOptions::parse_bytes_strict`]).
+pub enum StrictError<'s> {
+  /// A fatal parse error prevented scanning the lockfile.
+  Parse(Error),
+  /// The lockfile parsed partially, but failed strict completeness checks
+  /// (unparsed trailing text or duplicate `__metadata:` blocks).
+  Incomplete(Box<Report<'s>>),
+}
+
+impl fmt::Debug for StrictError<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Parse(e) => f.debug_tuple("Parse").field(e).finish(),
+      Self::Incomplete(r) => f.debug_tuple("Incomplete").field(r).finish(),
+    }
+  }
+}
+
+impl fmt::Display for StrictError<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Parse(e) => fmt::Display::fmt(e, f),
+      Self::Incomplete(r) => {
+        if let Some(first) = r.diagnostics.first() {
+          write!(f, "incomplete lockfile: {first}")
+        } else {
+          f.write_str("incomplete lockfile")
+        }
+      }
+    }
+  }
+}
+
+impl std::error::Error for StrictError<'_> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Parse(e) => Some(e),
+      Self::Incomplete(_) => None,
+    }
+  }
+}
+
+impl From<Error> for StrictError<'_> {
+  #[inline]
+  fn from(e: Error) -> Self {
+    Self::Parse(e)
+  }
+}
+
+/// Error returned by [`crate::ParseOptions::parse_file_strict`] and
+/// [`crate::ParseOptions::parse_file_strict_with`].
+pub enum StrictFileError {
+  /// Reading, memory-mapping, UTF-8 validation, or fatal lockfile parsing failed.
+  File(FileError),
+  /// The lockfile parsed partially, but failed strict completeness checks
+  /// (unparsed trailing text or duplicate `__metadata:` blocks).
+  Incomplete(Box<Report<'static>>),
+}
+
+impl fmt::Debug for StrictFileError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::File(e) => f.debug_tuple("File").field(e).finish(),
+      Self::Incomplete(r) => f.debug_tuple("Incomplete").field(r).finish(),
+    }
+  }
+}
+
+impl fmt::Display for StrictFileError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::File(e) => fmt::Display::fmt(e, f),
+      Self::Incomplete(r) => {
+        if let Some(first) = r.diagnostics.first() {
+          write!(f, "incomplete lockfile: {first}")
+        } else {
+          f.write_str("incomplete lockfile")
+        }
+      }
+    }
+  }
+}
+
+impl std::error::Error for StrictFileError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::File(e) => Some(e),
+      Self::Incomplete(_) => None,
+    }
+  }
+}
+
+impl From<FileError> for StrictFileError {
+  #[inline]
+  fn from(e: FileError) -> Self {
+    Self::File(e)
   }
 }

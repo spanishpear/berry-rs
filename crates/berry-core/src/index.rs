@@ -5,12 +5,92 @@
 //! map inside the parallel scanner. A failed index build leaves the [`Lockfile`]
 //! intact for diagnostics or fallback.
 
+mod owned;
+
+pub use owned::OwnedIndex;
+
 use crate::lockfile::Lockfile;
 use crate::record::{EntryId, NameRange, SourceSpan, Text};
+use owned::FxBuildHasher;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+
+/// Options controlling which posting tables and duplicate checks are built by
+/// [`Lockfile::index_with`] and [`Lockfile::into_owned_index`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IndexOptions {
+  policy: DuplicatePolicy,
+  by_ident: bool,
+  by_descriptor: bool,
+}
+
+impl IndexOptions {
+  /// Default options: [`DuplicatePolicy::KeepAll`] with both `by_ident` and
+  /// `by_descriptor` posting tables enabled.
+  #[inline]
+  #[must_use]
+  pub const fn new() -> Self {
+    Self {
+      policy: DuplicatePolicy::KeepAll,
+      by_ident: true,
+      by_descriptor: true,
+    }
+  }
+
+  /// Configure the [`DuplicatePolicy`] enforced while building the index.
+  #[inline]
+  #[must_use]
+  pub const fn duplicate_policy(mut self, policy: DuplicatePolicy) -> Self {
+    self.policy = policy;
+    self
+  }
+
+  /// Enable or disable the `by_ident` posting table.
+  #[inline]
+  #[must_use]
+  pub const fn by_ident(mut self, enabled: bool) -> Self {
+    self.by_ident = enabled;
+    self
+  }
+
+  /// Enable or disable the `by_descriptor` posting table.
+  #[inline]
+  #[must_use]
+  pub const fn by_descriptor(mut self, enabled: bool) -> Self {
+    self.by_descriptor = enabled;
+    self
+  }
+
+  /// Configured [`DuplicatePolicy`].
+  #[inline]
+  #[must_use]
+  pub const fn duplicate_policy_value(self) -> DuplicatePolicy {
+    self.policy
+  }
+
+  /// Whether the `by_ident` table is enabled.
+  #[inline]
+  #[must_use]
+  pub const fn indexes_idents(self) -> bool {
+    self.by_ident
+  }
+
+  /// Whether the `by_descriptor` table is enabled.
+  #[inline]
+  #[must_use]
+  pub const fn indexes_descriptors(self) -> bool {
+    self.by_descriptor
+  }
+}
+
+impl Default for IndexOptions {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
 
 /// Policy governing duplicate entry descriptors during [`Lockfile::index`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,11 +139,14 @@ impl fmt::Display for Duplicate {
 
 impl std::error::Error for Duplicate {}
 
+/// Fast `FxHash`-backed map alias for index construction.
+type FxMap<K, V> = HashMap<K, V, FxBuildHasher>;
+
 /// Zero-copy hashable key representing an entry's exact ordered descriptor list.
 #[derive(Clone, Copy)]
-struct GroupKey<'l> {
-  rows: &'l [NameRange],
-  text: Text<'l>,
+pub struct GroupKey<'l> {
+  pub rows: &'l [NameRange],
+  pub text: Text<'l>,
 }
 
 impl PartialEq for GroupKey<'_> {
@@ -99,32 +182,44 @@ impl Hash for GroupKey<'_> {
 pub struct Index<'l> {
   policy: DuplicatePolicy,
   entry_count: usize,
-  by_ident: HashMap<&'l str, Range<usize>>,
+  by_ident: HashMap<&'l str, Range<usize>, FxBuildHasher>,
   ident_postings: Vec<EntryId>,
-  by_descriptor: HashMap<(&'l str, &'l str), Range<usize>>,
+  by_descriptor: HashMap<(&'l str, &'l str), Range<usize>, FxBuildHasher>,
   descriptor_postings: Vec<EntryId>,
 }
 
 impl<'l> Index<'l> {
-  /// Build an ordered posting index over `lockfile`, enforcing `policy`.
-  pub(crate) fn build(
+  /// Build an ordered posting index over `lockfile`, enforcing `options`.
+  pub(crate) fn build_with(
     lockfile: &'l Lockfile<'_>,
-    policy: DuplicatePolicy,
+    options: IndexOptions,
   ) -> Result<Self, Duplicate> {
     let entry_count = lockfile.len();
-    let mut ident_counts: HashMap<&'l str, usize> = HashMap::with_capacity(entry_count);
-    let mut desc_counts: HashMap<(&'l str, &'l str), usize> = HashMap::with_capacity(entry_count);
-    let mut seen_groups: HashMap<GroupKey<'l>, (EntryId, Option<SourceSpan>)> =
+    let policy = options.duplicate_policy_value();
+    let want_ident = options.indexes_idents();
+    let want_desc = options.indexes_descriptors();
+
+    let mut ident_counts: HashMap<&'l str, usize, FxBuildHasher> = if want_ident {
+      HashMap::with_capacity_and_hasher(entry_count, FxBuildHasher)
+    } else {
+      HashMap::with_hasher(FxBuildHasher)
+    };
+    let mut desc_counts: HashMap<(&'l str, &'l str), usize, FxBuildHasher> = if want_desc {
+      HashMap::with_capacity_and_hasher(entry_count, FxBuildHasher)
+    } else {
+      HashMap::with_hasher(FxBuildHasher)
+    };
+    let mut seen_groups: HashMap<GroupKey<'l>, (EntryId, Option<SourceSpan>), FxBuildHasher> =
       if policy == DuplicatePolicy::RejectOrderedGroup {
-        HashMap::with_capacity(entry_count)
+        HashMap::with_capacity_and_hasher(entry_count, FxBuildHasher)
       } else {
-        HashMap::new()
+        HashMap::with_hasher(FxBuildHasher)
       };
-    let mut seen_descs: HashMap<(&'l str, &'l str), (EntryId, Option<SourceSpan>)> =
+    let mut seen_descs: HashMap<(&'l str, &'l str), (EntryId, Option<SourceSpan>), FxBuildHasher> =
       if policy == DuplicatePolicy::RejectDescriptor {
-        HashMap::with_capacity(entry_count)
+        HashMap::with_capacity_and_hasher(entry_count, FxBuildHasher)
       } else {
-        HashMap::new()
+        HashMap::with_hasher(FxBuildHasher)
       };
 
     let mut total_ident_postings = 0usize;
@@ -152,6 +247,10 @@ impl<'l> Index<'l> {
         seen_groups.insert(key, (id, span));
       }
 
+      if !want_ident && !want_desc && policy != DuplicatePolicy::RejectDescriptor {
+        continue;
+      }
+
       entry_idents.clear();
       entry_descs.clear();
       for desc in entry.descriptors() {
@@ -171,13 +270,13 @@ impl<'l> Index<'l> {
           seen_descs.insert((name, range), (id, span));
         }
 
-        if !entry_descs.contains(&(name, range)) {
+        if want_desc && !entry_descs.contains(&(name, range)) {
           entry_descs.push((name, range));
           *desc_counts.entry((name, range)).or_insert(0) += 1;
           total_desc_postings += 1;
         }
 
-        if !entry_idents.contains(&name) {
+        if want_ident && !entry_idents.contains(&name) {
           entry_idents.push(name);
           *ident_counts.entry(name).or_insert(0) += 1;
           total_ident_postings += 1;
@@ -186,37 +285,19 @@ impl<'l> Index<'l> {
     }
 
     // Prefix sums for flat dense posting arrays.
-    let (by_ident, mut ident_cursor) = build_offsets(ident_counts);
-    let (by_descriptor, mut desc_cursor) = build_offsets(desc_counts);
+    let (by_ident, ident_cursor) = build_offsets(ident_counts);
+    let (by_descriptor, desc_cursor) = build_offsets(desc_counts);
 
     // Pass 2: scatter EntryIds into their dense slices in exact file order.
-    let mut ident_postings = vec![EntryId::ZERO; total_ident_postings];
-    let mut descriptor_postings = vec![EntryId::ZERO; total_desc_postings];
-
-    for entry in lockfile.entries() {
-      let id = entry.id();
-      entry_idents.clear();
-      entry_descs.clear();
-      for desc in entry.descriptors() {
-        let name = desc.ident().as_str();
-        let range = desc.range();
-
-        if !entry_descs.contains(&(name, range)) {
-          entry_descs.push((name, range));
-          if let Some(pos) = desc_cursor.get_mut(&(name, range)) {
-            descriptor_postings[*pos] = id;
-            *pos += 1;
-          }
-        }
-        if !entry_idents.contains(&name) {
-          entry_idents.push(name);
-          if let Some(pos) = ident_cursor.get_mut(name) {
-            ident_postings[*pos] = id;
-            *pos += 1;
-          }
-        }
-      }
-    }
+    let (ident_postings, descriptor_postings) = scatter_borrowed_postings(
+      lockfile,
+      want_ident,
+      want_desc,
+      total_ident_postings,
+      total_desc_postings,
+      ident_cursor,
+      desc_cursor,
+    );
 
     Ok(Self {
       policy,
@@ -280,12 +361,57 @@ impl<'l> Index<'l> {
   }
 }
 
+/// Scatter [`EntryId`] postings into their pre-allocated dense arrays in file order.
+fn scatter_borrowed_postings<'l>(
+  lockfile: &'l Lockfile<'_>,
+  want_ident: bool,
+  want_desc: bool,
+  total_ident_postings: usize,
+  total_desc_postings: usize,
+  mut ident_cursor: FxMap<&'l str, usize>,
+  mut desc_cursor: FxMap<(&'l str, &'l str), usize>,
+) -> (Vec<EntryId>, Vec<EntryId>) {
+  let mut ident_postings = vec![EntryId::ZERO; total_ident_postings];
+  let mut descriptor_postings = vec![EntryId::ZERO; total_desc_postings];
+  if !want_ident && !want_desc {
+    return (ident_postings, descriptor_postings);
+  }
+
+  let mut entry_idents: Vec<&'l str> = Vec::with_capacity(4);
+  let mut entry_descs: Vec<(&'l str, &'l str)> = Vec::with_capacity(4);
+  for entry in lockfile.entries() {
+    let id = entry.id();
+    entry_idents.clear();
+    entry_descs.clear();
+    for desc in entry.descriptors() {
+      let name = desc.ident().as_str();
+      let range = desc.range();
+
+      if want_desc && !entry_descs.contains(&(name, range)) {
+        entry_descs.push((name, range));
+        if let Some(pos) = desc_cursor.get_mut(&(name, range)) {
+          descriptor_postings[*pos] = id;
+          *pos += 1;
+        }
+      }
+      if want_ident && !entry_idents.contains(&name) {
+        entry_idents.push(name);
+        if let Some(pos) = ident_cursor.get_mut(name) {
+          ident_postings[*pos] = id;
+          *pos += 1;
+        }
+      }
+    }
+  }
+  (ident_postings, descriptor_postings)
+}
+
 /// Convert per-key posting counts into dense prefix-sum ranges and write cursors.
 fn build_offsets<K: Eq + Hash + Copy>(
-  counts: HashMap<K, usize>,
-) -> (HashMap<K, Range<usize>>, HashMap<K, usize>) {
-  let mut ranges = HashMap::with_capacity(counts.len());
-  let mut cursors = HashMap::with_capacity(counts.len());
+  counts: FxMap<K, usize>,
+) -> (FxMap<K, Range<usize>>, FxMap<K, usize>) {
+  let mut ranges = FxMap::with_capacity_and_hasher(counts.len(), FxBuildHasher);
+  let mut cursors = FxMap::with_capacity_and_hasher(counts.len(), FxBuildHasher);
   let mut offset = 0usize;
   for (key, count) in counts {
     ranges.insert(key, offset..offset + count);

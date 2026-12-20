@@ -2,12 +2,12 @@
 //! plus struct-of-arrays span tables) and its sequential and parallel entry iterators.
 
 use crate::error::Error;
-use crate::index::{Duplicate, DuplicatePolicy, Index};
+use crate::index::{Duplicate, DuplicatePolicy, Index, IndexOptions, OwnedIndex};
 use crate::options::{CompactFeatures, InstanceGraphVersion, ParseOptions};
 use crate::pipeline::{self, Segment};
 use crate::record::{ArenaLen, ByteOffset, EntryId, EntryRec, MetadataBlock, SourceSpan, Text};
 use crate::scan::Preamble;
-use crate::table::{SegTabs, Slabs, SpanSlab};
+use crate::table::{Slabs, SpanSlab};
 use crate::view::EntryView;
 use rayon::iter::plumbing::{Consumer, Producer, ProducerCallback, UnindexedConsumer, bridge};
 use rayon::iter::{IndexedParallelIterator, ParallelIterator};
@@ -388,13 +388,20 @@ impl<'a> Lockfile<'a> {
     self.entries()
   }
 
+  /// On-demand physical source span lookup for one `(segment, local)` entry.
+  #[inline]
+  pub(crate) fn span_for_segment_row(&self, seg: &Segment, local: usize) -> Option<SourceSpan> {
+    if !self.captures_spans {
+      return None;
+    }
+    span_at(self.span_slab.get(&seg.span_win), local)
+  }
+
   /// All entries, in file order.
   #[must_use]
   pub fn entries(&self) -> Entries<'_> {
     Entries {
-      text: self.text(),
-      slabs: &self.slabs,
-      span_slab: self.captures_spans.then_some(&self.span_slab),
+      lf: self,
       segs: self.segs[..self.used].iter(),
       front: None,
       back: None,
@@ -413,9 +420,7 @@ impl<'a> Lockfile<'a> {
       .position(|seg| !self.slabs.entries(&seg.tabs).is_empty())
       .unwrap_or(segs.len());
     ParEntries {
-      text: self.text(),
-      slabs: &self.slabs,
-      span_slab: self.captures_spans.then_some(&self.span_slab),
+      lf: self,
       segs: &segs[first_non_empty..],
       len: self.len,
     }
@@ -437,17 +442,12 @@ impl<'a> Lockfile<'a> {
     let seg = &segs[s];
     let local = i - seg.base.as_usize();
     let rec = self.slabs.entries(&seg.tabs).get(local)?;
-    let span = self
-      .captures_spans
-      .then(|| span_at(self.span_slab.get(&seg.span_win), local))
-      .flatten();
     Some(EntryView::new(
-      self.text(),
-      &self.slabs,
-      &seg.tabs,
+      self,
+      seg,
       rec,
       id,
-      span,
+      crate::record::RowIdx::from_usize(local),
     ))
   }
 
@@ -456,7 +456,15 @@ impl<'a> Lockfile<'a> {
   ///
   /// A failed index build leaves this [`Lockfile`] untouched.
   pub fn index(&self, policy: DuplicatePolicy) -> Result<Index<'_>, Duplicate> {
-    Index::build(self, policy)
+    Index::build_with(self, IndexOptions::new().duplicate_policy(policy))
+  }
+
+  /// Build an ordered borrowed posting [`Index`] with fine-grained [`IndexOptions`]
+  /// (opt-in `by_ident` / `by_descriptor` tables and [`DuplicatePolicy`]).
+  ///
+  /// A failed index build leaves this [`Lockfile`] untouched.
+  pub fn index_with(&self, options: IndexOptions) -> Result<Index<'_>, Duplicate> {
+    Index::build_with(self, options)
   }
 
   /// Number of span tables that outgrew the window reserved for them and
@@ -503,6 +511,24 @@ impl<'a> Lockfile<'a> {
   }
 }
 
+impl Lockfile<'static> {
+  /// Consume this owned [`Lockfile<'static>`] and build an [`OwnedIndex`] with
+  /// flat span-keyed open-addressed posting tables (zero `unsafe`, zero
+  /// `String` allocations, `Send + Sync + 'static`).
+  ///
+  /// # Errors
+  ///
+  /// On duplicate collision under `options.duplicate_policy`, returns both the
+  /// [`Duplicate`] error and the intact `Lockfile<'static>` so ownership is
+  /// never lost.
+  pub fn into_owned_index(
+    self,
+    options: IndexOptions,
+  ) -> Result<OwnedIndex, (Duplicate, Box<Self>)> {
+    OwnedIndex::build(self, options)
+  }
+}
+
 impl fmt::Debug for Lockfile<'_> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Lockfile")
@@ -527,9 +553,8 @@ impl<'l> IntoIterator for &'l Lockfile<'_> {
 /// Active segment slice cursor for double-ended iteration over one segment's rows.
 #[derive(Clone)]
 struct SegRun<'l> {
-  tabs: &'l SegTabs,
+  seg: &'l Segment,
   rows: &'l [EntryRec],
-  starts: &'l [ByteOffset],
   base: usize,
   front: usize,
   back: usize,
@@ -537,19 +562,11 @@ struct SegRun<'l> {
 
 impl<'l> SegRun<'l> {
   #[inline]
-  fn new(
-    slabs: &'l Slabs,
-    span_slab: Option<&'l SpanSlab>,
-    seg: &'l Segment,
-    start: usize,
-    end: usize,
-  ) -> Self {
-    let rows = slabs.entries(&seg.tabs);
-    let starts = span_slab.map_or(&[][..], |slab| slab.get(&seg.span_win));
+  fn new(lf: &'l Lockfile<'l>, seg: &'l Segment, start: usize, end: usize) -> Self {
+    let rows = lf.slabs.entries(&seg.tabs);
     Self {
-      tabs: &seg.tabs,
+      seg,
       rows,
-      starts,
       base: seg.base.as_usize(),
       front: start,
       back: end.min(rows.len()),
@@ -557,7 +574,7 @@ impl<'l> SegRun<'l> {
   }
 
   #[inline]
-  fn next_front(&mut self, text: Text<'l>, slabs: &'l Slabs) -> Option<EntryView<'l>> {
+  fn next_front(&mut self, lf: &'l Lockfile<'l>) -> Option<EntryView<'l>> {
     if self.front >= self.back {
       return None;
     }
@@ -565,16 +582,17 @@ impl<'l> SegRun<'l> {
     self.front += 1;
     let rec = &self.rows[local];
     let id = EntryId::from_usize(self.base + local);
-    let span = if self.starts.is_empty() {
-      None
-    } else {
-      span_at(self.starts, local)
-    };
-    Some(EntryView::new(text, slabs, self.tabs, rec, id, span))
+    Some(EntryView::new(
+      lf,
+      self.seg,
+      rec,
+      id,
+      crate::record::RowIdx::from_usize(local),
+    ))
   }
 
   #[inline]
-  fn next_back(&mut self, text: Text<'l>, slabs: &'l Slabs) -> Option<EntryView<'l>> {
+  fn next_back(&mut self, lf: &'l Lockfile<'l>) -> Option<EntryView<'l>> {
     if self.front >= self.back {
       return None;
     }
@@ -582,21 +600,20 @@ impl<'l> SegRun<'l> {
     let local = self.back;
     let rec = &self.rows[local];
     let id = EntryId::from_usize(self.base + local);
-    let span = if self.starts.is_empty() {
-      None
-    } else {
-      span_at(self.starts, local)
-    };
-    Some(EntryView::new(text, slabs, self.tabs, rec, id, span))
+    Some(EntryView::new(
+      lf,
+      self.seg,
+      rec,
+      id,
+      crate::record::RowIdx::from_usize(local),
+    ))
   }
 }
 
 /// Iterator over the entries of a [`Lockfile`], in file order.
 #[derive(Clone)]
 pub struct Entries<'l> {
-  text: Text<'l>,
-  slabs: &'l Slabs,
-  span_slab: Option<&'l SpanSlab>,
+  lf: &'l Lockfile<'l>,
   /// Segments not yet entered from either end.
   segs: std::slice::Iter<'l, Segment>,
   front: Option<SegRun<'l>>,
@@ -611,20 +628,20 @@ impl<'l> Iterator for Entries<'l> {
   fn next(&mut self) -> Option<EntryView<'l>> {
     loop {
       if let Some(run) = &mut self.front {
-        if let Some(view) = run.next_front(self.text, self.slabs) {
+        if let Some(view) = run.next_front(self.lf) {
           self.remaining -= 1;
           return Some(view);
         }
         self.front = None;
       }
       if let Some(s) = self.segs.next() {
-        let len = self.slabs.entries(&s.tabs).len();
+        let len = self.lf.slabs.entries(&s.tabs).len();
         if len > 0 {
-          self.front = Some(SegRun::new(self.slabs, self.span_slab, s, 0, len));
+          self.front = Some(SegRun::new(self.lf, s, 0, len));
         }
       } else {
         let run = self.back.as_mut()?;
-        let view = run.next_front(self.text, self.slabs)?;
+        let view = run.next_front(self.lf)?;
         self.remaining -= 1;
         return Some(view);
       }
@@ -641,20 +658,20 @@ impl DoubleEndedIterator for Entries<'_> {
   fn next_back(&mut self) -> Option<Self::Item> {
     loop {
       if let Some(run) = &mut self.back {
-        if let Some(view) = run.next_back(self.text, self.slabs) {
+        if let Some(view) = run.next_back(self.lf) {
           self.remaining -= 1;
           return Some(view);
         }
         self.back = None;
       }
       if let Some(s) = self.segs.next_back() {
-        let len = self.slabs.entries(&s.tabs).len();
+        let len = self.lf.slabs.entries(&s.tabs).len();
         if len > 0 {
-          self.back = Some(SegRun::new(self.slabs, self.span_slab, s, 0, len));
+          self.back = Some(SegRun::new(self.lf, s, 0, len));
         }
       } else {
         let run = self.front.as_mut()?;
-        let view = run.next_back(self.text, self.slabs)?;
+        let view = run.next_back(self.lf)?;
         self.remaining -= 1;
         return Some(view);
       }
@@ -679,9 +696,7 @@ impl fmt::Debug for Entries<'_> {
 /// [`Producer`] rather than performing `O(log segments)` lookup per item.
 #[derive(Clone)]
 pub struct ParEntries<'l> {
-  text: Text<'l>,
-  slabs: &'l Slabs,
-  span_slab: Option<&'l SpanSlab>,
+  lf: &'l Lockfile<'l>,
   segs: &'l [Segment],
   len: usize,
 }
@@ -718,9 +733,7 @@ impl IndexedParallelIterator for ParEntries<'_> {
     CB: ProducerCallback<Self::Item>,
   {
     callback.callback(ParEntriesProducer {
-      text: self.text,
-      slabs: self.slabs,
-      span_slab: self.span_slab,
+      lf: self.lf,
       segs: self.segs,
       start_in_first: 0,
       len: self.len,
@@ -729,9 +742,7 @@ impl IndexedParallelIterator for ParEntries<'_> {
 }
 
 struct ParEntriesProducer<'l> {
-  text: Text<'l>,
-  slabs: &'l Slabs,
-  span_slab: Option<&'l SpanSlab>,
+  lf: &'l Lockfile<'l>,
   segs: &'l [Segment],
   start_in_first: usize,
   len: usize,
@@ -744,9 +755,7 @@ impl<'l> Producer for ParEntriesProducer<'l> {
   fn into_iter(self) -> Self::IntoIter {
     if self.len == 0 || self.segs.is_empty() {
       return Entries {
-        text: self.text,
-        slabs: self.slabs,
-        span_slab: self.span_slab,
+        lf: self.lf,
         segs: [].iter(),
         front: None,
         back: None,
@@ -762,42 +771,20 @@ impl<'l> Producer for ParEntriesProducer<'l> {
     let last_end = (last_global - self.segs[last_seg_idx].base.as_usize()) + 1;
 
     if last_seg_idx == 0 {
-      let front = SegRun::new(
-        self.slabs,
-        self.span_slab,
-        &self.segs[0],
-        self.start_in_first,
-        last_end,
-      );
+      let front = SegRun::new(self.lf, &self.segs[0], self.start_in_first, last_end);
       Entries {
-        text: self.text,
-        slabs: self.slabs,
-        span_slab: self.span_slab,
+        lf: self.lf,
         segs: [].iter(),
         front: Some(front),
         back: None,
         remaining: self.len,
       }
     } else {
-      let first_len = self.slabs.entries(&self.segs[0].tabs).len();
-      let front = SegRun::new(
-        self.slabs,
-        self.span_slab,
-        &self.segs[0],
-        self.start_in_first,
-        first_len,
-      );
-      let back = SegRun::new(
-        self.slabs,
-        self.span_slab,
-        &self.segs[last_seg_idx],
-        0,
-        last_end,
-      );
+      let first_len = self.lf.slabs.entries(&self.segs[0].tabs).len();
+      let front = SegRun::new(self.lf, &self.segs[0], self.start_in_first, first_len);
+      let back = SegRun::new(self.lf, &self.segs[last_seg_idx], 0, last_end);
       Entries {
-        text: self.text,
-        slabs: self.slabs,
-        span_slab: self.span_slab,
+        lf: self.lf,
         segs: self.segs[1..last_seg_idx].iter(),
         front: Some(front),
         back: Some(back),
@@ -809,9 +796,7 @@ impl<'l> Producer for ParEntriesProducer<'l> {
   fn split_at(self, index: usize) -> (Self, Self) {
     if index == 0 {
       let empty = Self {
-        text: self.text,
-        slabs: self.slabs,
-        span_slab: self.span_slab,
+        lf: self.lf,
         segs: &[],
         start_in_first: 0,
         len: 0,
@@ -820,9 +805,7 @@ impl<'l> Producer for ParEntriesProducer<'l> {
     }
     if index >= self.len {
       let empty = Self {
-        text: self.text,
-        slabs: self.slabs,
-        span_slab: self.span_slab,
+        lf: self.lf,
         segs: &[],
         start_in_first: 0,
         len: 0,
@@ -842,17 +825,13 @@ impl<'l> Producer for ParEntriesProducer<'l> {
       &self.segs[..=split_seg]
     };
     let left = Self {
-      text: self.text,
-      slabs: self.slabs,
-      span_slab: self.span_slab,
+      lf: self.lf,
       segs: left_segs,
       start_in_first: self.start_in_first,
       len: index,
     };
     let right = Self {
-      text: self.text,
-      slabs: self.slabs,
-      span_slab: self.span_slab,
+      lf: self.lf,
       segs: &self.segs[split_seg..],
       start_in_first: right_start,
       len: self.len - index,
