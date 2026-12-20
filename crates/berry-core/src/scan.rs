@@ -219,7 +219,8 @@ impl Key {
 
 /// Identify the two-space indented property key at `k0` and return its `:` offset
 /// using a single byte-discriminated `starts_with` comparison.
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn known_key(b: &[u8], k0: usize) -> Option<(Key, usize)> {
   let rest = b.get(k0..)?;
   let (lit, key): (&[u8], Key) = match *rest.first()? {
@@ -356,7 +357,8 @@ fn entry<M: Mask64, S: SpanSink>(
 }
 
 /// Apply one inline `  key: value` property line to `scalars`.
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn scalar_property(
   b: &[u8],
   key: Key,
@@ -419,7 +421,8 @@ fn push_extras(
 
 /// Parse the descriptor list header at `pos` (`"a@1, b@2":`, `a@1:`, or
 /// wrapped `? "a@1, ..."\n:`) and return `(list_start, list_end, body_pos)`.
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn key_line<M: Mask64>(
   b: &[u8],
   pos: usize,
@@ -438,7 +441,8 @@ fn key_line<M: Mask64>(
 
 /// Split comma-separated `name@range` items in `b[q..e]` at their first
 /// non-leading `@` (preserving scoped `@scope/name` prefixes).
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn descriptors(b: &[u8], mut q: usize, e: usize, out: &mut Table<'_, NameRange>) -> Option<()> {
   loop {
     let end = find(b',', &b[q..e]).map_or(e, |i| q + i);
