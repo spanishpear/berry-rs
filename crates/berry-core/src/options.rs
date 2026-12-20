@@ -4,6 +4,7 @@ use crate::error::{Error, ErrorKind};
 use crate::file::FileError;
 use crate::lockfile::{Buffers, Lockfile, Metadata, Source};
 use crate::pipeline::Plan;
+use crate::report::{Report, StrictError, StrictFileError, inspect_lockfile};
 use crate::{file, scan};
 use std::fmt;
 use std::num::NonZeroU8;
@@ -208,12 +209,15 @@ impl FromStr for CompactFeatures {
   }
 }
 
-/// Controls acceptance of embedded instance-graph and compact metadata.
+/// Controls acceptance of embedded instance-graph, compact metadata, and
+/// opt-in physical source-span capture.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ParseOptions {
   instance_graph: bool,
   compact: CompactFeatures,
   strict_metadata: bool,
+  source_spans: bool,
 }
 
 impl ParseOptions {
@@ -223,20 +227,22 @@ impl ParseOptions {
     Self::standard()
   }
 
-  /// The original parser behavior with no extended metadata scanning.
+  /// The original parser behavior with no extended metadata scanning and no
+  /// physical source-span capture (`NoCapture` zero-cost default path).
   #[must_use]
   pub const fn standard() -> Self {
     Self {
       instance_graph: false,
       compact: CompactFeatures::NONE,
       strict_metadata: false,
+      source_spans: false,
     }
   }
 
   /// Enable every supported extension and reject unknown metadata keys.
   ///
-  /// Parsing under these options also validates graph and compact metadata;
-  /// invalid values return an [`Error`] from [`Self::parse`].
+  /// Physical source-span capture remains opt-in via [`Self::source_spans`] so
+  /// extended consumers that do not hash raw stanzas pay zero span-slab cost.
   ///
   /// # Examples
   ///
@@ -247,6 +253,7 @@ impl ParseOptions {
   /// assert!(options.allows_instance_graph());
   /// assert!(options.allowed_compact().workspace_edges());
   /// assert!(options.is_strict_metadata());
+  /// assert!(!options.captures_source_spans());
   /// ```
   #[must_use]
   pub const fn extended() -> Self {
@@ -254,6 +261,7 @@ impl ParseOptions {
       instance_graph: true,
       compact: CompactFeatures::ALL,
       strict_metadata: true,
+      source_spans: false,
     }
   }
 
@@ -278,6 +286,18 @@ impl ParseOptions {
     self
   }
 
+  /// Capture exact physical source byte spans per entry in a parallel disjoint
+  /// slab (`Capture` mode), enabling [`EntryView::source_span`](crate::EntryView::source_span)
+  /// and [`EntryView::raw_bytes`](crate::EntryView::raw_bytes).
+  ///
+  /// Disabled by default (`NoCapture`) so consumers that do not need raw stanza
+  /// bytes pay zero extra slabs or scan instructions.
+  #[must_use]
+  pub const fn source_spans(mut self, enabled: bool) -> Self {
+    self.source_spans = enabled;
+    self
+  }
+
   /// Whether instance graphs are permitted.
   #[must_use]
   pub const fn allows_instance_graph(&self) -> bool {
@@ -294,6 +314,12 @@ impl ParseOptions {
   #[must_use]
   pub const fn is_strict_metadata(&self) -> bool {
     self.strict_metadata
+  }
+
+  /// Whether physical per-entry source spans are captured during parsing.
+  #[must_use]
+  pub const fn captures_source_spans(&self) -> bool {
+    self.source_spans
   }
 
   /// Parse borrowed UTF-8 lockfile text under these options.
@@ -369,6 +395,136 @@ impl ParseOptions {
     file::parse_file_with(path.as_ref(), buffers, *self)
   }
 
+  /// Parse borrowed UTF-8 lockfile text and produce a completeness [`Report`].
+  ///
+  /// Call [`Report::require_complete`] to enforce strict completeness with zero
+  /// unparsed tail or duplicate `__metadata:` blocks.
+  ///
+  /// # Errors
+  ///
+  /// Returns a fatal parse [`Error`] under the same conditions as [`Self::parse`].
+  pub fn inspect<'a>(&self, src: &'a str) -> Result<Report<'a>, Error> {
+    self.inspect_with(src, &mut Buffers::new())
+  }
+
+  /// [`Self::inspect`] reusing storage in `buffers`.
+  pub fn inspect_with<'a>(&self, src: &'a str, buffers: &mut Buffers) -> Result<Report<'a>, Error> {
+    self.parse_with(src, buffers).map(inspect_lockfile)
+  }
+
+  /// Validate UTF-8 bytes, parse, and produce a completeness [`Report`].
+  pub fn inspect_bytes<'a>(&self, src: &'a [u8]) -> Result<Report<'a>, Error> {
+    self.inspect_bytes_with(src, &mut Buffers::new())
+  }
+
+  /// [`Self::inspect_bytes`] reusing storage in `buffers`.
+  pub fn inspect_bytes_with<'a>(
+    &self,
+    src: &'a [u8],
+    buffers: &mut Buffers,
+  ) -> Result<Report<'a>, Error> {
+    self.parse_bytes_with(src, buffers).map(inspect_lockfile)
+  }
+
+  /// Map or read a file, parse, and produce a completeness [`Report`].
+  pub fn inspect_file(&self, path: impl AsRef<Path>) -> Result<Report<'static>, FileError> {
+    self.inspect_file_with(path, &mut Buffers::new())
+  }
+
+  /// [`Self::inspect_file`] reusing storage in `buffers`.
+  pub fn inspect_file_with(
+    &self,
+    path: impl AsRef<Path>,
+    buffers: &mut Buffers,
+  ) -> Result<Report<'static>, FileError> {
+    self.parse_file_with(path, buffers).map(inspect_lockfile)
+  }
+
+  /// Parse borrowed UTF-8 lockfile text and require strict completeness (zero
+  /// unparsed trailing text and zero duplicate `__metadata:` blocks).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`StrictError::Parse`] on fatal syntax/header errors, or
+  /// [`StrictError::Incomplete`] carrying the diagnostic [`Report`] if any
+  /// trailing text or duplicate `__metadata:` block was encountered.
+  pub fn parse_strict<'a>(&self, src: &'a str) -> Result<Lockfile<'a>, StrictError<'a>> {
+    self.parse_strict_with(src, &mut Buffers::new())
+  }
+
+  /// [`Self::parse_strict`] reusing storage in `buffers`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`StrictError`] under the same conditions as [`Self::parse_strict`].
+  pub fn parse_strict_with<'a>(
+    &self,
+    src: &'a str,
+    buffers: &mut Buffers,
+  ) -> Result<Lockfile<'a>, StrictError<'a>> {
+    self
+      .inspect_with(src, buffers)?
+      .require_complete()
+      .map_err(StrictError::Incomplete)
+  }
+
+  /// Validate UTF-8 bytes, parse, and require strict completeness.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`StrictError::Parse`] on UTF-8 or fatal parse errors, or
+  /// [`StrictError::Incomplete`] if trailing text or duplicate metadata blocks
+  /// were encountered.
+  pub fn parse_bytes_strict<'a>(&self, src: &'a [u8]) -> Result<Lockfile<'a>, StrictError<'a>> {
+    self.parse_bytes_strict_with(src, &mut Buffers::new())
+  }
+
+  /// [`Self::parse_bytes_strict`] reusing storage in `buffers`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`StrictError`] under the same conditions as [`Self::parse_bytes_strict`].
+  pub fn parse_bytes_strict_with<'a>(
+    &self,
+    src: &'a [u8],
+    buffers: &mut Buffers,
+  ) -> Result<Lockfile<'a>, StrictError<'a>> {
+    self
+      .inspect_bytes_with(src, buffers)?
+      .require_complete()
+      .map_err(StrictError::Incomplete)
+  }
+
+  /// Map or read a file, parse, and require strict completeness.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`StrictFileError::File`] on filesystem, UTF-8, or fatal parse
+  /// errors, or [`StrictFileError::Incomplete`] if trailing text or duplicate
+  /// metadata blocks were encountered.
+  pub fn parse_file_strict(
+    &self,
+    path: impl AsRef<Path>,
+  ) -> Result<Lockfile<'static>, StrictFileError> {
+    self.parse_file_strict_with(path, &mut Buffers::new())
+  }
+
+  /// [`Self::parse_file_strict`] reusing storage in `buffers`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`StrictFileError`] under the same conditions as [`Self::parse_file_strict`].
+  pub fn parse_file_strict_with(
+    &self,
+    path: impl AsRef<Path>,
+    buffers: &mut Buffers,
+  ) -> Result<Lockfile<'static>, StrictFileError> {
+    self
+      .inspect_file_with(path, buffers)?
+      .require_complete()
+      .map_err(StrictFileError::Incomplete)
+  }
+
   /// Inspect a complete metadata prefix without parsing any entries.
   ///
   /// The supplied prefix must end after the metadata separator or continue
@@ -403,7 +559,7 @@ impl ParseOptions {
   /// assert_eq!(metadata.body_offset(), prefix.len());
   /// ```
   pub fn parse_preamble<'a>(&self, prefix: &'a str) -> Result<PreambleMetadata<'a>, Error> {
-    let pre = scan::preamble(prefix.as_bytes(), *self, true)?;
+    let pre = scan::preamble(prefix.as_bytes(), *self)?;
     let body = pre.body.as_usize();
     if !prefix[..body].ends_with("\n\n") || prefix[body..].starts_with([' ', '\t']) {
       return Err(Error::new(ErrorKind::InvalidMetadata, body));
@@ -661,6 +817,7 @@ mod tests {
   }
 
   #[test]
+  #[allow(clippy::too_many_lines)]
   fn graph_blocks_are_borrowed_and_not_accepted_without_header() {
     let body = concat!(
       "\"@scope/app@workspace:packages/app\":\n",
@@ -685,7 +842,7 @@ mod tests {
     assert_eq!(lf.len(), 2);
     assert_eq!(lf.remaining(), "");
     assert!(lf.has_instance_graph());
-    let entry = lf.entry(0).unwrap();
+    let entry = lf.entry(crate::EntryId::new(0)).unwrap();
     assert_eq!(
       entry
         .original_descriptors()
@@ -720,15 +877,37 @@ mod tests {
       "@scope/pkg@npm:2"
     );
     assert!(virtuals.get("peer-2").unwrap().is_empty());
-    assert!(lf.entry(1).unwrap().original_descriptors().is_empty());
-    assert!(lf.entry(1).unwrap().dependency_overrides().is_empty());
-    assert!(lf.entry(1).unwrap().virtuals().is_empty());
+    assert!(
+      lf.entry(crate::EntryId::new(1))
+        .unwrap()
+        .original_descriptors()
+        .is_empty()
+    );
+    assert!(
+      lf.entry(crate::EntryId::new(1))
+        .unwrap()
+        .dependency_overrides()
+        .is_empty()
+    );
+    assert!(
+      lf.entry(crate::EntryId::new(1))
+        .unwrap()
+        .virtuals()
+        .is_empty()
+    );
     assert_eq!(lf.__spills(), 0);
 
     let bytes = ParseOptions::extended()
       .parse_bytes(src.as_bytes())
       .unwrap();
-    assert_eq!(bytes.entry(0).unwrap().virtuals().len(), 2);
+    assert_eq!(
+      bytes
+        .entry(crate::EntryId::new(0))
+        .unwrap()
+        .virtuals()
+        .len(),
+      2
+    );
     let starts = [
       src.find("  virtuals:").unwrap() + 3,
       src.find("next@npm:2").unwrap(),
@@ -741,10 +920,17 @@ mod tests {
     )
     .unwrap();
     assert_eq!(split.len(), lf.len());
-    assert_eq!(split.entry(0).unwrap().dependency_overrides().len(), 3);
+    assert_eq!(
+      split
+        .entry(crate::EntryId::new(0))
+        .unwrap()
+        .dependency_overrides()
+        .len(),
+      3
+    );
     assert!(
       split
-        .entry(0)
+        .entry(crate::EntryId::new(0))
         .unwrap()
         .virtuals()
         .get("peer-2")

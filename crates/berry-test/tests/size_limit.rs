@@ -33,11 +33,11 @@ fn u32_max_input_keeps_empty_fields() {
         Ok(lockfile) => {
           assert!(total < u32::MAX as usize);
           assert_eq!(lockfile.remaining(), "");
-          let e = lockfile.entry(0).unwrap();
+          let e = lockfile.entry(berry::EntryId::new(0)).unwrap();
           let got = if field == "version" {
             e.version()
           } else {
-            e.resolution()
+            e.resolution().map(berry::ResolutionView::raw)
           };
           assert_eq!(got, Some(""), "{field} at {total}");
         }

@@ -158,17 +158,16 @@ pub fn view_consistency(lf: &berry::Lockfile<'_>) -> Result<(), String> {
   if lf.entries().len() != lf.len() || lf.entries().count() != lf.len() {
     return Err("entry count".to_owned());
   }
-  if lf
-    .entries()
-    .rev()
-    .zip((0..lf.len()).rev())
-    .any(|(e, i)| lf.entry(i).map(|x| x.version()) != Some(e.version()))
-  {
+  if lf.entries().rev().zip((0..lf.len()).rev()).any(|(e, i)| {
+    lf.entry(berry::EntryId::new(u32::try_from(i).unwrap()))
+      .map(|x| x.version())
+      != Some(e.version())
+  }) {
     return Err("reverse iteration".to_owned());
   }
   for (n, e) in lf.entries().enumerate() {
     let fail = |what: &str| Err(format!("entry {n}: {what}"));
-    let Some(at) = lf.entry(n) else {
+    let Some(at) = lf.entry(berry::EntryId::new(u32::try_from(n).unwrap())) else {
       return fail("entry(i) missing");
     };
     if at.version() != e.version() || at.descriptors().len() != e.descriptors().len() {

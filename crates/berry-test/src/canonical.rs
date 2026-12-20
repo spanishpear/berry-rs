@@ -131,14 +131,21 @@ pub fn write(out: &mut impl Write, lockfile: &Lockfile<'_>) -> io::Result<()> {
     }
     write_graph(out, e)?;
     writeln!(out, "  version: {}", opt_str(e.version()))?;
-    writeln!(out, "  resolution: {}", opt_str(e.resolution()))?;
-    match e.resolution_locator() {
+    writeln!(
+      out,
+      "  resolution: {}",
+      opt_str(e.resolution().map(berry::ResolutionView::raw))
+    )?;
+    match e
+      .resolution()
+      .and_then(|r| berry::Locator::from_resolution(r.raw()))
+    {
       None => writeln!(out, "  resolution_locator: <none>")?,
       Some(l) => writeln!(
         out,
         "  resolution_locator: {} reference={:?}",
         ident(l.ident()),
-        l.reference()
+        l.reference_str()
       )?,
     }
     writeln!(out, "  language_name: {:?}", e.language_name())?;
@@ -261,7 +268,7 @@ __metadata:
       "integrity: \"sha512-q+Z/9w==\"",
       "conditions: \"os=darwin & cpu=arm64\"",
       "scope=<none> name=\"zeta\" => scope=<none> name=\"zeta\" range=\"npm:^1.0.0\"",
-      "scope=<none> name=\"react\" => scope=<none> name=\"react\" range=\"^18.0.0\" protocol_str=<none> protocol=Unknown selector=\"^18.0.0\"",
+      "scope=<none> name=\"react\" => scope=<none> name=\"react\" range=\"^18.0.0\" protocol_str=<none> protocol=Implicit selector=\"^18.0.0\"",
       "scope=<none> name=\"zeta\" => built=Some(false) optional=Some(true) unplugged=None",
       "scope=<none> name=\"react\" => optional=true",
       "\"zed\" => \"bin/zed.js\"",

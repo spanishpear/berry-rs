@@ -8,7 +8,7 @@ fn view_accessors_apply_last_wins() {
     "{HEAD}\"a@npm:1\":\n  dependencies:\n    z: npm:1\n    \"@s/b\": npm:2\n    z: npm:3\n  bin:\n    t: ./1\n    t: ./2\n  dependenciesMeta:\n    z:\n      built: true\n    z:\n      built: false\n  peerDependencies:\n    p: \"*\"\n    p: ^1\n  peerDependenciesMeta:\n    p:\n      optional: true\n    p:\n      optional: false\n"
   );
   let lf = berry::parse(&src).unwrap();
-  let e = lf.entry(0).unwrap();
+  let e = lf.entry(berry::EntryId::new(0)).unwrap();
   let deps: Vec<_> = e
     .dependencies()
     .iter()

@@ -696,7 +696,7 @@ mod tests {
     assert_eq!(names(&hydrated), expected);
     assert!(
       hydrated
-        .entry(0)
+        .entry(crate::EntryId::new(0))
         .unwrap()
         .dependencies()
         .get("removed")
@@ -704,7 +704,7 @@ mod tests {
     );
     assert!(
       hydrated
-        .entry(0)
+        .entry(crate::EntryId::new(0))
         .unwrap()
         .dependencies()
         .get("peerOnly")

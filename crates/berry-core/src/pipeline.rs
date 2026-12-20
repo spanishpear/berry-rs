@@ -11,13 +11,15 @@
 use crate::error::{Error, ErrorKind};
 use crate::options::ParseOptions;
 use crate::record::{ArenaLen, ByteOffset, EntryIdx, MAX_INPUT_LEN};
-use crate::scan::{self, Outcome, Preamble, scan_range};
-use crate::table::{self, SegTabs, Slabs, Wins};
+use crate::scan::{self, Capture, Outcome, Preamble, scan_range, scan_range_capture};
+use crate::table::{self, SegTabs, Slabs, SpanSlab, SpanWin, SpanWins, Wins};
 
 /// One chunk of the body and its tables (with segment-local row indices).
 #[derive(Debug)]
 pub struct Segment {
   pub tabs: SegTabs,
+  /// Opt-in physical entry start offsets + end sentinel (`Capture` mode only).
+  pub(crate) span_win: SpanWin,
   /// Exact synthetic resolution byte count measured for this segment.
   pub(crate) derived: ArenaLen,
   /// Index of the segment's first entry in the lockfile.
@@ -41,6 +43,7 @@ impl Default for Segment {
   fn default() -> Self {
     Self {
       tabs: SegTabs::default(),
+      span_win: SpanWin::default(),
       derived: ArenaLen::ZERO,
       base: EntryIdx::ZERO,
       start: ByteOffset::ZERO,
@@ -67,22 +70,27 @@ pub enum Plan<'p> {
 #[derive(Clone, Copy)]
 pub struct Run {
   pub pre: Preamble,
+  /// Exclusive end byte offset of the primary `__metadata:` block.
+  pub meta_end: ByteOffset,
   /// `segs[..used]` hold the populated segments in file order.
   pub used: usize,
   pub len: usize,
   pub entries_end: ByteOffset,
   pub rest_offset: ByteOffset,
+  /// Whether physical per-entry source spans were captured in `span_slab`.
+  pub captures_spans: bool,
 }
 
 /// Parse validated UTF-8 `src` into `slabs` and `segs`, reusing their storage.
 pub fn run(
   src: &str,
   slabs: &mut Slabs,
+  span_slab: &mut SpanSlab,
   segs: &mut Vec<Segment>,
   plan: Plan<'_>,
   options: ParseOptions,
 ) -> Result<Run, Error> {
-  run_bytes(src.as_bytes(), slabs, segs, plan, options, false)
+  run_bytes(src.as_bytes(), slabs, span_slab, segs, plan, options, false)
 }
 
 /// Parse `b` into `slabs` and `segs`, optionally fusing per-chunk UTF-8
@@ -95,6 +103,7 @@ pub fn run(
 pub fn run_bytes(
   b: &[u8],
   slabs: &mut Slabs,
+  span_slab: &mut SpanSlab,
   segs: &mut Vec<Segment>,
   plan: Plan<'_>,
   options: ParseOptions,
@@ -103,7 +112,7 @@ pub fn run_bytes(
   if b.len() > MAX_INPUT_LEN {
     return Err(Error::new(ErrorKind::InputTooLarge, 0));
   }
-  let pre = match scan::preamble(b, options, false) {
+  let pre = match scan::preamble(b, options) {
     Ok(pre) => {
       if check_utf8 && let Some(at) = crate::utf8::first_invalid_in_chunk(&b[..pre.body.as_usize()])
       {
@@ -123,21 +132,50 @@ pub fn run_bytes(
   let n = plan_chunks(b, pre.body.as_usize(), plan, segs);
   let segs = &mut segs[..n];
   place_tables(slabs, segs, graph);
-  scan(b, segs, slabs.wins(), graph, check_utf8);
-  if check_utf8 && let Some(at) = segs.iter().find_map(|seg| seg.utf8_err) {
-    return Err(crate::utf8::invalid_utf8(at.as_usize()));
-  }
-  let (used, len, entries_end) = stitch(b, slabs, segs, graph)?;
+  let captures_spans = options.captures_source_spans();
+  let (used, len, entries_end) = if captures_spans {
+    place_spans(span_slab, segs);
+    scan_capture(b, segs, slabs.wins(), span_slab.wins(), graph, check_utf8);
+    if check_utf8 && let Some(at) = segs.iter().find_map(|seg| seg.utf8_err) {
+      return Err(crate::utf8::invalid_utf8(at.as_usize()));
+    }
+    stitch_capture(b, slabs, span_slab, segs, graph)?
+  } else {
+    scan(b, segs, slabs.wins(), graph, check_utf8);
+    if check_utf8 && let Some(at) = segs.iter().find_map(|seg| seg.utf8_err) {
+      return Err(crate::utf8::invalid_utf8(at.as_usize()));
+    }
+    stitch(b, slabs, segs, graph)?
+  };
   let tail = b
     .get(entries_end.as_usize()..)
     .unwrap_or(&[])
     .trim_ascii_start();
+  let complete_eof = tail.is_empty();
+  if captures_spans
+    && complete_eof
+    && len > 0
+    && let Some(last_seg) = segs[..used]
+      .iter_mut()
+      .rev()
+      .find(|seg| !slabs.entries(&seg.tabs).is_empty())
+    && let Some(sentinel) = span_slab.get_mut(&mut last_seg.span_win).last_mut()
+  {
+    *sentinel = ByteOffset::from_usize(b.len());
+  }
+  let meta_end = if len == 0 && complete_eof {
+    ByteOffset::from_usize(b.len())
+  } else {
+    pre.body
+  };
   Ok(Run {
     pre,
+    meta_end,
     used,
     len,
     entries_end,
     rest_offset: ByteOffset::from_usize(b.len() - tail.len()),
+    captures_spans,
   })
 }
 
@@ -306,6 +344,114 @@ fn repair(b: &[u8], slabs: &mut Slabs, seg: &mut Segment, cursor: ByteOffset, gr
   scan_chunk(b, seg, wins, graph, false);
 }
 
+/// Size the opt-in physical span slab and give every chunk its window (`Capture` mode only).
+fn place_spans(span_slab: &mut SpanSlab, segs: &mut [Segment]) {
+  let total: usize = segs.iter().map(|seg| table::wanted_spans(seg.len())).sum();
+  span_slab.begin(total);
+  for seg in segs.iter_mut() {
+    let want = table::wanted_spans(seg.len());
+    span_slab.place(&mut seg.span_win, want);
+  }
+}
+
+/// Scan each chunk in parallel while recording physical entry start offsets (`Capture` mode).
+fn scan_capture(
+  b: &[u8],
+  segs: &mut [Segment],
+  wins: Wins<'_>,
+  span_wins: SpanWins<'_>,
+  graph: bool,
+  check_utf8: bool,
+) {
+  match segs {
+    [] => {}
+    [seg] => scan_chunk_capture(b, seg, wins, span_wins, graph, check_utf8),
+    _ => {
+      let (left, right) = segs.split_at_mut(segs.len() / 2);
+      let (wa, wb) = wins.split_at(&right[0].tabs);
+      let (sa, sb) = span_wins.split_at(&right[0].span_win);
+      rayon::join(
+        || scan_capture(b, left, wa, sa, graph, check_utf8),
+        || scan_capture(b, right, wb, sb, graph, check_utf8),
+      );
+    }
+  }
+}
+
+/// Validate `seg` as UTF-8 when `check_utf8` is enabled, then scan entries and record spans.
+fn scan_chunk_capture(
+  b: &[u8],
+  seg: &mut Segment,
+  wins: Wins<'_>,
+  span_wins: SpanWins<'_>,
+  graph: bool,
+  check_utf8: bool,
+) {
+  if check_utf8 {
+    let chunk = &b[seg.start.as_usize()..seg.stop.as_usize()];
+    if let Some(rel) = crate::utf8::first_invalid_in_chunk(chunk) {
+      seg.utf8_err = Some(ByteOffset::from_usize(seg.start.as_usize() + rel));
+      return;
+    }
+  }
+  seg.utf8_err = None;
+  let outcome = {
+    let mut ix = seg.tabs.open(wins);
+    let mut capture = Capture::new(seg.span_win.open(span_wins));
+    scan_range_capture(b, seg.start, seg.stop, &mut ix, graph, &mut capture)
+  };
+  seg.outcome = outcome;
+}
+
+/// Stitch chunks in file order while maintaining physical entry span windows (`Capture` mode).
+fn stitch_capture(
+  b: &[u8],
+  slabs: &mut Slabs,
+  span_slab: &mut SpanSlab,
+  segs: &mut [Segment],
+  graph: bool,
+) -> Result<(usize, usize, ByteOffset), Error> {
+  let mut cursor = segs.first().map_or(ByteOffset::ZERO, |s| s.start);
+  let mut len = 0usize;
+  for (i, seg) in segs.iter_mut().enumerate() {
+    seg.base = EntryIdx::from_usize(len);
+    if seg.start != cursor {
+      if seg.stop <= cursor {
+        seg.tabs.clear();
+        seg.span_win.clear();
+        seg.derived = ArenaLen::ZERO;
+        continue;
+      }
+      repair_capture(b, slabs, span_slab, seg, cursor, graph);
+    }
+    len += slabs.entries(&seg.tabs).len();
+    match seg.outcome {
+      Outcome::Reached(end) => cursor = end,
+      Outcome::Stopped(at) => return Ok((i + 1, len, at)),
+      Outcome::Failed(e) => return Err(e),
+    }
+  }
+  Ok((segs.len(), len, cursor))
+}
+
+/// Re-scan one chunk from `cursor` while resetting and recapturing its physical spans.
+#[cold]
+#[inline(never)]
+fn repair_capture(
+  b: &[u8],
+  slabs: &mut Slabs,
+  span_slab: &mut SpanSlab,
+  seg: &mut Segment,
+  cursor: ByteOffset,
+  graph: bool,
+) {
+  seg.start = cursor;
+  seg.derived = ArenaLen::ZERO;
+  let wins = slabs.wins_for(&seg.tabs);
+  let span_wins = span_slab.wins_for(&seg.span_win);
+  scan_chunk_capture(b, seg, wins, span_wins, graph, false);
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -386,10 +532,11 @@ mod tests {
   }
 
   fn run_split(src: &str, starts: &[usize]) -> (Store, Result<Run, Error>) {
-    let (mut slabs, mut segs) = (Slabs::default(), Vec::new());
+    let (mut slabs, mut span_slab, mut segs) = (Slabs::default(), SpanSlab::default(), Vec::new());
     let r = run(
       src,
       &mut slabs,
+      &mut span_slab,
       &mut segs,
       Plan::Starts(starts),
       ParseOptions::standard(),

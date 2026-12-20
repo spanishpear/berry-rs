@@ -11,9 +11,12 @@
 //! (and [`Dependencies::last_wins`]) give that same last-wins result.
 
 use crate::graph::{Overrides, Virtuals};
-use crate::ident::{Descriptor, Ident, Locator};
+use crate::ident::{Descriptor, Ident, ResolutionView};
+use crate::lockfile::Lockfile;
+use crate::pipeline::Segment;
 use crate::record::{
-  EntryRec, ExtrasRec, GraphRec, Language, MetaField, MetaRec, NameRange, PackedMeta, Text,
+  EntryId, EntryRec, ExtrasRec, GraphRec, Language, MetaField, MetaRec, NameRange, PackedMeta,
+  RowIdx, SourceSpan, Text,
 };
 use crate::table::{SegTabs, Slabs};
 use std::fmt;
@@ -83,26 +86,76 @@ fn peer_dependency_meta(m: PackedMeta) -> PeerDependencyMeta {
 /// line) and its package fields.
 #[derive(Clone, Copy)]
 pub struct EntryView<'l> {
-  src: Text<'l>,
-  slabs: &'l Slabs,
-  tabs: &'l SegTabs,
+  lf: &'l Lockfile<'l>,
+  seg: &'l Segment,
   rec: &'l EntryRec,
+  id: EntryId,
+  local: RowIdx,
 }
+
+const _: () = assert!(size_of::<EntryView<'_>>() <= 32);
 
 impl<'l> EntryView<'l> {
   #[inline]
   pub(crate) const fn new(
-    src: Text<'l>,
-    slabs: &'l Slabs,
-    tabs: &'l SegTabs,
+    lf: &'l Lockfile<'l>,
+    seg: &'l Segment,
     rec: &'l EntryRec,
+    id: EntryId,
+    local: RowIdx,
   ) -> Self {
     Self {
-      src,
-      slabs,
-      tabs,
+      lf,
+      seg,
       rec,
+      id,
+      local,
     }
+  }
+
+  #[inline]
+  fn src(&self) -> Text<'l> {
+    self.lf.text()
+  }
+
+  #[inline]
+  const fn slabs(&self) -> &'l Slabs {
+    &self.lf.slabs
+  }
+
+  #[inline]
+  const fn tabs(&self) -> &'l SegTabs {
+    &self.seg.tabs
+  }
+
+  /// Snapshot-scoped zero-based [`EntryId`] of this entry in file order.
+  #[inline]
+  #[must_use]
+  pub const fn id(self) -> EntryId {
+    self.id
+  }
+
+  /// Physical byte span of this entry in the original lockfile source, if
+  /// parsed with [`ParseOptions::source_spans(true)`](crate::ParseOptions::source_spans).
+  ///
+  /// Looked up on demand so `NoCapture` iteration pays zero per-entry overhead.
+  /// Never addresses synthetic arena text.
+  #[inline]
+  #[must_use]
+  pub fn source_span(self) -> Option<SourceSpan> {
+    self
+      .lf
+      .span_for_segment_row(self.seg, self.local.as_usize())
+  }
+
+  /// Exact raw source bytes of this entry in the original lockfile source, if
+  /// parsed with [`ParseOptions::source_spans(true)`](crate::ParseOptions::source_spans).
+  ///
+  /// Never includes synthetic resolution or hydrated workspace text.
+  #[inline]
+  #[must_use]
+  pub fn raw_bytes(self) -> Option<&'l [u8]> {
+    self.source_span()?.slice_bytes(self.lf.source().as_bytes())
   }
 
   /// The entry's descriptors (the comma-separated key line), in order.
@@ -110,22 +163,31 @@ impl<'l> EntryView<'l> {
   #[must_use]
   pub fn descriptors(&self) -> Descriptors<'l> {
     Descriptors {
-      src: self.src,
-      items: self.rec.descs.slice(self.slabs.descs(self.tabs)),
+      src: self.src(),
+      items: self.rec.descs.slice(self.slabs().descs(self.tabs())),
     }
+  }
+
+  /// Borrow this entry's raw descriptor row slice for zero-copy indexing.
+  #[inline]
+  pub(crate) fn descriptor_rows(&self) -> (&'l [NameRange], Text<'l>) {
+    (
+      self.rec.descs.slice(self.slabs().descs(self.tabs())),
+      self.src(),
+    )
   }
 
   /// Borrow this entry's cold [`ExtrasRec`], when present.
   #[inline]
   fn extras(&self) -> Option<&ExtrasRec> {
-    self.rec.extras.get(self.slabs.extras(self.tabs))
+    self.rec.extras.get(self.slabs().extras(self.tabs()))
   }
 
   /// Resolve this entry's [`GraphRec`], defaulting to [`GraphRec::EMPTY`].
   #[inline]
   fn graph(&self) -> GraphRec {
     self.extras().map_or(GraphRec::EMPTY, |extras| {
-      extras.graph.get(self.slabs.graphs(self.tabs))
+      extras.graph.get(self.slabs().graphs(self.tabs()))
     })
   }
 
@@ -134,11 +196,11 @@ impl<'l> EntryView<'l> {
   #[must_use]
   pub fn original_descriptors(&self) -> Descriptors<'l> {
     Descriptors {
-      src: self.src,
+      src: self.src(),
       items: self
         .graph()
         .original_descriptors
-        .slice(self.slabs.odescs(self.tabs)),
+        .slice(self.slabs().odescs(self.tabs())),
     }
   }
 
@@ -147,11 +209,11 @@ impl<'l> EntryView<'l> {
   #[must_use]
   pub fn dependency_overrides(&self) -> Overrides<'l> {
     Overrides::new(
-      self.src,
+      self.src(),
       self
         .graph()
         .overrides
-        .slice(self.slabs.overrides(self.tabs)),
+        .slice(self.slabs().overrides(self.tabs())),
     )
   }
 
@@ -160,9 +222,9 @@ impl<'l> EntryView<'l> {
   #[must_use]
   pub fn virtuals(&self) -> Virtuals<'l> {
     Virtuals::new(
-      self.src,
-      self.slabs.overrides(self.tabs),
-      self.graph().virtuals.slice(self.slabs.virts(self.tabs)),
+      self.src(),
+      self.slabs().overrides(self.tabs()),
+      self.graph().virtuals.slice(self.slabs().virts(self.tabs())),
     )
   }
 
@@ -170,23 +232,18 @@ impl<'l> EntryView<'l> {
   #[inline]
   #[must_use]
   pub fn version(&self) -> Option<&'l str> {
-    self.rec.version.opt(self.src)
+    self.rec.version.opt(self.src())
   }
 
-  /// `resolution`, quotes stripped.
+  /// `resolution`, quotes stripped, wrapped in a typed [`ResolutionView`].
   #[inline]
   #[must_use]
-  pub fn resolution(&self) -> Option<&'l str> {
-    self.rec.resolution.opt(self.src)
-  }
-
-  /// `resolution` split into ident and reference
-  /// ([`Locator::from_resolution`]); `None` without a resolution or without
-  /// an `@` to split at.
-  #[inline]
-  #[must_use]
-  pub fn resolution_locator(&self) -> Option<Locator<'l>> {
-    self.resolution().and_then(Locator::from_resolution)
+  pub fn resolution(&self) -> Option<ResolutionView<'l>> {
+    self
+      .rec
+      .resolution
+      .opt(self.src())
+      .map(|raw| ResolutionView::with_cached_protocol(raw, self.rec.flags.res_proto()))
   }
 
   /// `languageName` (raw value), `"unknown"` if absent.
@@ -198,7 +255,7 @@ impl<'l> EntryView<'l> {
       Language::Node => "node",
       Language::Custom => self
         .extras()
-        .and_then(|extras| extras.language.opt(self.src))
+        .and_then(|extras| extras.language.opt(self.src()))
         .unwrap_or("unknown"),
     }
   }
@@ -218,7 +275,7 @@ impl<'l> EntryView<'l> {
   #[inline]
   #[must_use]
   pub fn checksum(&self) -> Option<&'l str> {
-    self.rec.checksum.opt(self.src)
+    self.rec.checksum.opt(self.src())
   }
 
   /// `integrity`: the npm `dist.integrity` SRI string of the fetched tarball,
@@ -228,14 +285,14 @@ impl<'l> EntryView<'l> {
   #[inline]
   #[must_use]
   pub fn integrity(&self) -> Option<&'l str> {
-    self.rec.integrity.opt(self.src)
+    self.rec.integrity.opt(self.src())
   }
 
   /// `conditions` (raw value).
   #[inline]
   #[must_use]
   pub fn conditions(&self) -> Option<&'l str> {
-    self.extras()?.conditions.opt(self.src)
+    self.extras()?.conditions.opt(self.src())
   }
 
   /// `dependencies` lines, in source order.
@@ -243,8 +300,8 @@ impl<'l> EntryView<'l> {
   #[must_use]
   pub fn dependencies(&self) -> Dependencies<'l> {
     Dependencies {
-      src: self.src,
-      items: self.rec.deps.slice(self.slabs.deps(self.tabs)),
+      src: self.src(),
+      items: self.rec.deps.slice(self.slabs().deps(self.tabs())),
     }
   }
 
@@ -253,10 +310,10 @@ impl<'l> EntryView<'l> {
   #[must_use]
   pub fn peer_dependencies(&self) -> Dependencies<'l> {
     let items = self.extras().map_or(&[][..], |extras| {
-      extras.peers.slice(self.slabs.peers(self.tabs))
+      extras.peers.slice(self.slabs().peers(self.tabs()))
     });
     Dependencies {
-      src: self.src,
+      src: self.src(),
       items,
     }
   }
@@ -266,10 +323,10 @@ impl<'l> EntryView<'l> {
   #[must_use]
   pub fn bin(&self) -> Bins<'l> {
     let items = self.extras().map_or(&[][..], |extras| {
-      extras.bins.slice(self.slabs.bins(self.tabs))
+      extras.bins.slice(self.slabs().bins(self.tabs()))
     });
     Bins {
-      src: self.src,
+      src: self.src(),
       items,
     }
   }
@@ -279,10 +336,10 @@ impl<'l> EntryView<'l> {
   #[must_use]
   pub fn dependencies_meta(&self) -> DependenciesMeta<'l> {
     let items = self.extras().map_or(&[][..], |extras| {
-      extras.dmeta.slice(self.slabs.dmeta(self.tabs))
+      extras.dmeta.slice(self.slabs().dmeta(self.tabs()))
     });
     DependenciesMeta {
-      src: self.src,
+      src: self.src(),
       items,
     }
   }
@@ -292,10 +349,10 @@ impl<'l> EntryView<'l> {
   #[must_use]
   pub fn peer_dependencies_meta(&self) -> PeerDependenciesMeta<'l> {
     let items = self.extras().map_or(&[][..], |extras| {
-      extras.pmeta.slice(self.slabs.pmeta(self.tabs))
+      extras.pmeta.slice(self.slabs().pmeta(self.tabs()))
     });
     PeerDependenciesMeta {
-      src: self.src,
+      src: self.src(),
       items,
     }
   }

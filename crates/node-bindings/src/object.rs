@@ -107,7 +107,10 @@ fn flag(value: bool) -> &'static str {
 fn package(fields: &mut Fields<'_>, entry: EntryView<'_>, input: Option<&str>) -> Result<()> {
   for (key, value) in [
     ("version", entry.version()),
-    ("resolution", entry.resolution()),
+    (
+      "resolution",
+      entry.resolution().map(berry::ResolutionView::raw),
+    ),
     ("checksum", entry.checksum()),
     ("integrity", entry.integrity()),
   ] {

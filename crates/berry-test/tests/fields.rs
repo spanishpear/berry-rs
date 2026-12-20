@@ -47,7 +47,7 @@ fn every_field_of_a_full_entry_is_parsed() {
   assert_eq!(lf.metadata().cache_key, "10c0");
   assert_eq!(lf.len(), 2);
 
-  let e = lf.entry(0).unwrap();
+  let e = lf.entry(berry::EntryId::new(0)).unwrap();
   assert_eq!(e.descriptors().len(), 2);
   assert_eq!(
     e.descriptors()
@@ -57,10 +57,13 @@ fn every_field_of_a_full_entry_is_parsed() {
     ["alpha@npm:^1.0.0", "alpha@npm:^1.1.0"]
   );
   assert_eq!(e.version(), Some("1.2.0"));
-  assert_eq!(e.resolution(), Some("alpha@npm:1.2.0"));
-  let loc = e.resolution_locator().unwrap();
   assert_eq!(
-    (loc.ident().as_str(), loc.reference()),
+    e.resolution().map(berry::ResolutionView::raw),
+    Some("alpha@npm:1.2.0")
+  );
+  let loc = e.resolution().unwrap().locator().unwrap();
+  assert_eq!(
+    (loc.ident().as_str(), loc.reference_str()),
     ("alpha", "npm:1.2.0")
   );
   assert_eq!(e.language_name(), "node");
@@ -85,7 +88,7 @@ fn every_field_of_a_full_entry_is_parsed() {
   );
   assert_eq!(e.bin().get("alpha-cli"), Some("./bin/cli.js"));
 
-  let w = lf.entry(1).unwrap();
+  let w = lf.entry(berry::EntryId::new(1)).unwrap();
   assert_eq!(w.link_type(), LinkType::Soft);
   assert_eq!(w.language_name(), "unknown");
   assert_eq!(w.checksum(), None);

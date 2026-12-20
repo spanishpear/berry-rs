@@ -22,7 +22,9 @@ use crate::graph::WorkspacePath;
 use crate::ident::Locator;
 use crate::lockfile::Lockfile;
 use crate::pipeline::Segment;
-use crate::record::{ByteLen, ByteOffset, MAX_INPUT_LEN, NameRange, RowIdx, RowRange, Span, Text};
+use crate::record::{
+  ByteLen, ByteOffset, MAX_INPUT_LEN, NameRange, ResProto, RowIdx, RowRange, Span, Text,
+};
 use crate::table::{EntryRowWindows, Slabs};
 use rayon::prelude::*;
 use std::borrow::Borrow;
@@ -427,22 +429,25 @@ fn workspaces<'l>(segments: &[Segment], slabs: &Slabs, text: Text<'l>) -> Vec<Wo
     for (index, rec) in slabs.entries(&seg.tabs).iter().enumerate() {
       // Synthetic resolutions in `text.arena` come exclusively from `npmResolutions`
       // (`@npm:<version>`), never `workspace:` locators.
-      if rec.resolution.len.is_empty() || rec.resolution.start.as_usize() > src_len {
+      if rec.flags.res_proto() == ResProto::Npm
+        || rec.resolution.len.is_empty()
+        || rec.resolution.start.as_usize() > src_len
+      {
         continue;
       }
       let res = rec.resolution.get(text);
       if res.len() <= "@workspace:".len() {
         continue;
       }
-      let Some(path) = Locator::from_resolution(res)
-        .and_then(|locator| locator.reference().strip_prefix("workspace:"))
+      let Some(crate::ident::WorkspaceSelector::Path(path)) =
+        Locator::from_resolution(res).and_then(|locator| locator.reference().workspace_selector())
       else {
         continue;
       };
       items.push(WorkspaceItem {
         segment,
         entry: RowIdx::from_usize(index),
-        path,
+        path: path.as_str(),
       });
     }
   }
@@ -699,7 +704,7 @@ impl Lockfile<'_> {
   /// let lockfile = ParseOptions::extended().parse(src)?
   ///   .with_workspace_edges_using(&source)?;
   /// assert_eq!(
-  ///   lockfile.entry(0).unwrap().dependencies().get("local").unwrap().range(),
+  ///   lockfile.entry(berry::EntryId::new(0)).unwrap().dependencies().get("local").unwrap().range(),
   ///   "workspace:^",
   /// );
   /// # Ok::<(), Box<dyn std::error::Error>>(())

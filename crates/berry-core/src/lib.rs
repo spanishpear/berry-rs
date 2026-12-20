@@ -55,10 +55,12 @@ mod error;
 mod file;
 mod graph;
 pub mod ident;
+mod index;
 mod lockfile;
 mod options;
 mod pipeline;
 mod record;
+mod report;
 mod scan;
 mod semver_range;
 mod table;
@@ -76,13 +78,27 @@ pub use graph::{
   VirtualInstance, VirtualIter, Virtuals, WorkspacePath, WorkspacePathError,
 };
 #[doc(inline)]
-pub use ident::{Descriptor, Ident, Locator, Protocol, Range};
+pub use ident::{
+  Descriptor, Ident, Locator, NpmAlias, OwnedPatchLayer, Patch, PatchBase, PatchBaseBytes,
+  PatchChain, PatchDescriptor, PatchParam, PatchSpec, PatchSpecs, Protocol, Range, Reference,
+  ResolutionView, SyntaxError, SyntaxErrorKind, Virtual, WorkspaceSelector, package_name_from_key,
+  percent_decode, percent_decode_query,
+};
 #[doc(inline)]
-pub use lockfile::{Buffers, Entries, Lockfile, Metadata};
+pub use index::{Duplicate, DuplicatePolicy, Index, IndexOptions, OwnedIndex};
+#[doc(inline)]
+pub use lockfile::{Buffers, Entries, Lockfile, Metadata, ParEntries};
 #[doc(inline)]
 pub use options::{
   CompactFeatures, CompactParseError, InstanceGraphVersion, ParseOptions, PreambleMetadata,
   UnsupportedGraphVersion,
+};
+#[doc(inline)]
+pub use record::{EntryId, MetadataBlock, SourceSpan};
+#[doc(inline)]
+pub use report::{
+  Diagnostic, DiagnosticKind, MAX_DIAGNOSTICS, PartialLockfile, Report, StrictError,
+  StrictFileError,
 };
 #[doc(inline)]
 pub use view::{

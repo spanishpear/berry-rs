@@ -5,6 +5,13 @@ use std::fmt;
 pub struct VirtualId<'l>(pub(super) &'l str);
 
 impl<'l> VirtualId<'l> {
+  /// Validate a nonempty virtual identifier without a leading `virtual:` prefix.
+  #[inline]
+  #[must_use]
+  pub fn new(id: &'l str) -> Option<Self> {
+    (!id.is_empty() && !id.starts_with("virtual:")).then_some(Self(id))
+  }
+
   /// The identifier without a `virtual:` prefix.
   #[inline]
   #[must_use]

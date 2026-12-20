@@ -9,7 +9,7 @@
 use crate::error::{Error, ErrorKind};
 use crate::options::CompactFeatures;
 use crate::pipeline::Segment;
-use crate::record::{ArenaLen, ByteOffset, EntryRec, MAX_INPUT_LEN, NameRange, Span};
+use crate::record::{ArenaLen, ByteOffset, EntryRec, MAX_INPUT_LEN, NameRange, ResProto, Span};
 use crate::semver_range;
 use crate::table::{EntryRowWindows, Slabs};
 use core::mem::MaybeUninit;
@@ -210,9 +210,13 @@ fn measure_entries(
   for rec in entries {
     match classify_entry(src, compact, rec, descs) {
       Ok((EntryAction::Skip, _)) => {}
-      Ok((EntryAction::Workspace(span), _)) => rec.resolution = span,
+      Ok((EntryAction::Workspace(span), _)) => {
+        rec.resolution = span;
+        rec.flags.set_res_proto(ResProto::Workspace);
+      }
       Ok((EntryAction::Npm(bytes), _)) => {
         rec.resolution = Span::PENDING_NPM;
+        rec.flags.set_res_proto(ResProto::Npm);
         derived = derived.saturating_add_bytes(bytes);
       }
       Err(err) => return Err((derived, err)),
@@ -364,6 +368,7 @@ fn first_sequential_error(
     for rec in entries {
       if rec.resolution == Span::PENDING_NPM {
         rec.resolution = Span::NONE;
+        rec.flags.set_res_proto(ResProto::Unset);
       }
       match classify_entry(src, compact, rec, descs) {
         Ok((EntryAction::Skip | EntryAction::Workspace(_), _)) => {}
@@ -457,10 +462,14 @@ mod tests {
       ),
     );
     let lf = ParseOptions::extended().parse(&src).unwrap();
-    let resolution = lf.entry(0).unwrap().resolution().unwrap();
-    assert_eq!(resolution, "@scope/app@workspace:packages/app");
-    let start = src.find(resolution).unwrap();
-    assert_eq!(resolution.as_ptr(), src[start..].as_ptr());
+    let resolution = lf
+      .entry(crate::EntryId::new(0))
+      .unwrap()
+      .resolution()
+      .unwrap();
+    assert_eq!(resolution.raw(), "@scope/app@workspace:packages/app");
+    let start = src.find(resolution.raw()).unwrap();
+    assert_eq!(resolution.raw().as_ptr(), src[start..].as_ptr());
     assert_eq!(lf.source().as_ptr(), src.as_ptr());
     assert_eq!(lf.source(), src);
     assert_eq!(lf.remaining(), "");
@@ -480,14 +489,32 @@ mod tests {
     let lf = ParseOptions::extended()
       .parse_bytes(src.as_bytes())
       .unwrap();
-    let first = lf.entry(0).unwrap();
-    assert_eq!(first.resolution(), Some("@scope/pkg@npm:1.2.3-beta+build"));
+    let first = lf.entry(crate::EntryId::new(0)).unwrap();
     assert_eq!(
-      first.resolution_locator().unwrap().ident().as_str(),
+      first.resolution().map(crate::ResolutionView::raw),
+      Some("@scope/pkg@npm:1.2.3-beta+build")
+    );
+    assert_eq!(
+      first
+        .resolution()
+        .unwrap()
+        .locator()
+        .unwrap()
+        .ident()
+        .as_str(),
       "@scope/pkg"
     );
-    assert_eq!(lf.entry(1).unwrap().resolution(), Some("other@npm:written"));
-    assert_eq!(first.resolution().unwrap().as_ptr(), lf.arena.as_ptr());
+    assert_eq!(
+      lf.entry(crate::EntryId::new(1))
+        .unwrap()
+        .resolution()
+        .map(crate::ResolutionView::raw),
+      Some("other@npm:written")
+    );
+    assert_eq!(
+      first.resolution().unwrap().raw().as_ptr(),
+      lf.arena.as_ptr()
+    );
     assert_eq!(lf.source().as_ptr(), src.as_ptr());
     assert_eq!(lf.source(), src);
     assert_eq!(lf.entries_end(), src.len());
@@ -506,7 +533,7 @@ mod tests {
     ] {
       let src = source(features, body);
       let lf = ParseOptions::extended().parse(&src).unwrap();
-      assert_eq!(lf.entry(0).unwrap().resolution(), None);
+      assert_eq!(lf.entry(crate::EntryId::new(0)).unwrap().resolution(), None);
       assert_eq!(lf.arena, "");
     }
     let src = source(
@@ -518,10 +545,19 @@ mod tests {
     );
     let lf = ParseOptions::extended().parse(&src).unwrap();
     assert_eq!(
-      lf.entry(0).unwrap().resolution(),
+      lf.entry(crate::EntryId::new(0))
+        .unwrap()
+        .resolution()
+        .map(crate::ResolutionView::raw),
       Some("app@workspace:packages/app")
     );
-    assert_eq!(lf.entry(1).unwrap().resolution(), Some("pkg@patch:written"));
+    assert_eq!(
+      lf.entry(crate::EntryId::new(1))
+        .unwrap()
+        .resolution()
+        .map(crate::ResolutionView::raw),
+      Some("pkg@patch:written")
+    );
     assert_eq!(lf.arena, "");
   }
 
@@ -540,7 +576,10 @@ mod tests {
     )
     .unwrap();
     assert_eq!(
-      lf.entry(0).unwrap().resolution(),
+      lf.entry(crate::EntryId::new(0))
+        .unwrap()
+        .resolution()
+        .map(crate::ResolutionView::raw),
       Some("@scope/café@npm:1.0.0-β")
     );
     assert_eq!(lf.source(), src);
@@ -597,7 +636,13 @@ mod tests {
       let lf = ParseOptions::extended()
         .parse_with(&good, &mut buffers)
         .unwrap();
-      assert_eq!(lf.entry(0).unwrap().resolution(), Some("pkg@npm:1"));
+      assert_eq!(
+        lf.entry(crate::EntryId::new(0))
+          .unwrap()
+          .resolution()
+          .map(crate::ResolutionView::raw),
+        Some("pkg@npm:1")
+      );
       buffers = lf.into_buffers();
     }
   }
@@ -664,10 +709,12 @@ mod tests {
     }
     let src = source("npmResolutions", &body);
     let mut slabs = Slabs::default();
+    let mut span_slab = crate::table::SpanSlab::default();
     let mut segments = Vec::new();
     let run = crate::pipeline::run(
       &src,
       &mut slabs,
+      &mut span_slab,
       &mut segments,
       Plan::Target(usize::MAX),
       ParseOptions::extended(),
@@ -706,6 +753,7 @@ mod tests {
     let run = crate::pipeline::run(
       &src,
       &mut buffers.slabs,
+      &mut buffers.span_slab,
       &mut buffers.segs,
       Plan::Auto,
       ParseOptions::extended(),

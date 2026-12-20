@@ -231,6 +231,141 @@ impl Span {
   }
 }
 
+/// Lockfile-wide zero-based entry identifier scoped to one immutable [`Lockfile`](crate::Lockfile) snapshot.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntryId(u32);
+
+impl EntryId {
+  /// Entry identifier zero.
+  pub const ZERO: Self = Self(0);
+
+  /// Construct an entry identifier from its zero-based `u32` ordinal.
+  #[inline]
+  #[must_use]
+  pub const fn new(index: u32) -> Self {
+    Self(index)
+  }
+
+  /// Convert a `usize` entry index (`<= MAX_INPUT_LEN`).
+  #[inline]
+  #[must_use]
+  #[allow(clippy::cast_possible_truncation)]
+  pub const fn from_usize(index: usize) -> Self {
+    debug_assert!(index <= MAX_INPUT_LEN);
+    Self(index as u32)
+  }
+
+  /// Return the underlying zero-based `u32` ordinal.
+  #[inline]
+  #[must_use]
+  pub const fn as_u32(self) -> u32 {
+    self.0
+  }
+
+  /// Widen to `usize` for dense slot indexing.
+  #[inline]
+  #[must_use]
+  pub const fn index(self) -> usize {
+    self.0 as usize
+  }
+}
+
+/// Physical half-open byte span `[start, start + len)` within the original
+/// lockfile source bytes.
+///
+/// A `SourceSpan` never addresses synthetic arena text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SourceSpan {
+  start: u32,
+  len: u32,
+}
+
+const _: () = assert!(size_of::<SourceSpan>() == 8);
+
+impl SourceSpan {
+  /// Construct a physical source span from a byte `start` and byte `len`.
+  #[inline]
+  #[must_use]
+  pub const fn new(start: u32, len: u32) -> Self {
+    Self { start, len }
+  }
+
+  /// Construct a physical source span covering `[start, end)` (`start <= end <= MAX_INPUT_LEN`).
+  #[inline]
+  #[must_use]
+  #[allow(clippy::cast_possible_truncation)]
+  pub const fn from_offsets(start: usize, end: usize) -> Self {
+    debug_assert!(start <= end && end <= MAX_INPUT_LEN);
+    Self {
+      start: start as u32,
+      len: (end - start) as u32,
+    }
+  }
+
+  /// Starting byte offset within the original lockfile source.
+  #[inline]
+  #[must_use]
+  pub const fn start(self) -> u32 {
+    self.start
+  }
+
+  /// Byte length within the original lockfile source.
+  #[inline]
+  #[must_use]
+  pub const fn len(self) -> u32 {
+    self.len
+  }
+
+  /// Whether this span covers zero bytes.
+  #[inline]
+  #[must_use]
+  pub const fn is_empty(self) -> bool {
+    self.len == 0
+  }
+
+  /// Exclusive ending byte offset as `usize` (saturating on 32-bit overflow).
+  #[inline]
+  #[must_use]
+  pub const fn end(self) -> usize {
+    (self.start as usize).saturating_add(self.len as usize)
+  }
+
+  /// Half-open byte range `start..end` for slice indexing.
+  #[inline]
+  #[must_use]
+  pub const fn range(self) -> std::ops::Range<usize> {
+    (self.start as usize)..self.end()
+  }
+
+  /// Slice the original lockfile bytes covered by this span.
+  #[inline]
+  #[must_use]
+  pub fn slice_bytes(self, src: &[u8]) -> Option<&[u8]> {
+    let start = self.start as usize;
+    let end = start.checked_add(self.len as usize)?;
+    src.get(start..end)
+  }
+
+  /// Slice the original lockfile UTF-8 text covered by this span.
+  #[inline]
+  #[must_use]
+  pub fn slice_str(self, src: &str) -> Option<&str> {
+    let start = self.start as usize;
+    let end = start.checked_add(self.len as usize)?;
+    src.get(start..end)
+  }
+}
+
+/// Physical source span and raw bytes of one `__metadata:` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MetadataBlock<'s> {
+  /// Physical byte span of this `__metadata:` block in the original source.
+  pub span: SourceSpan,
+  /// Exact raw source bytes of this `__metadata:` block.
+  pub raw: &'s [u8],
+}
+
 /// Lockfile-wide zero-based entry index.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -418,6 +553,8 @@ impl EntryFlags {
   const LINK_SOFT: u8 = 1;
   const LANG_SHIFT: u8 = 1;
   const LANG_MASK: u8 = 3 << Self::LANG_SHIFT;
+  const RES_PROTO_SHIFT: u8 = 3;
+  const RES_PROTO_MASK: u8 = 3 << Self::RES_PROTO_SHIFT;
 
   /// Whether `linkType` was set to `soft`.
   #[inline]
@@ -457,6 +594,36 @@ impl EntryFlags {
     };
     self.0 = (self.0 & !Self::LANG_MASK) | (bits << Self::LANG_SHIFT);
   }
+
+  /// Read the cached protocol tag for a derived compact resolution.
+  #[inline]
+  #[must_use]
+  pub const fn res_proto(self) -> ResProto {
+    match (self.0 & Self::RES_PROTO_MASK) >> Self::RES_PROTO_SHIFT {
+      1 => ResProto::Workspace,
+      2 => ResProto::Npm,
+      _ => ResProto::Unset,
+    }
+  }
+
+  /// Set the cached protocol tag for a derived compact resolution.
+  #[inline]
+  pub const fn set_res_proto(&mut self, proto: ResProto) {
+    self.0 = (self.0 & !Self::RES_PROTO_MASK) | ((proto as u8) << Self::RES_PROTO_SHIFT);
+  }
+}
+
+/// Cached protocol tag for derived compact resolutions (packed into [`EntryFlags`]).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResProto {
+  /// Explicit or absent resolution; protocol classified lazily on demand.
+  #[default]
+  Unset = 0,
+  /// Derived `workspace:` resolution borrowing a path descriptor.
+  Workspace = 1,
+  /// Derived `npm:` resolution materialized in the synthetic arena.
+  Npm = 2,
 }
 
 /// Hot per-entry record (56 bytes, 4-byte aligned: rows are packed, so some
@@ -473,7 +640,7 @@ pub struct EntryRec {
   pub flags: EntryFlags,
 }
 
-const _: () = assert!(size_of::<EntryRec>() <= 64);
+const _: () = assert!(size_of::<EntryRec>() == 56);
 
 impl EntryRec {
   /// Empty hot entry record with absent scalar spans and no extras.

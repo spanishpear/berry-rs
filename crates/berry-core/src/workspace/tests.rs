@@ -14,7 +14,7 @@ pub(super) fn source(deps: &str) -> String {
 
 pub(super) fn names(lockfile: &Lockfile<'_>) -> Vec<(String, String)> {
   lockfile
-    .entry(0)
+    .entry(crate::EntryId::new(0))
     .unwrap()
     .dependencies()
     .iter()
@@ -51,7 +51,7 @@ fn injected_edges_merge_in_name_order_without_copying_the_source() {
   );
   assert_eq!(
     lockfile
-      .entry(0)
+      .entry(crate::EntryId::new(0))
       .unwrap()
       .dependencies()
       .get("beta")
@@ -61,7 +61,7 @@ fn injected_edges_merge_in_name_order_without_copying_the_source() {
   );
   assert_eq!(
     lockfile
-      .entry(0)
+      .entry(crate::EntryId::new(0))
       .unwrap()
       .peer_dependencies()
       .get("peer")
@@ -69,7 +69,14 @@ fn injected_edges_merge_in_name_order_without_copying_the_source() {
       .range(),
     "workspace:*"
   );
-  assert_eq!(lockfile.entry(0).unwrap().dependency_overrides().len(), 0);
+  assert_eq!(
+    lockfile
+      .entry(crate::EntryId::new(0))
+      .unwrap()
+      .dependency_overrides()
+      .len(),
+    0
+  );
 
   let hash: HashMap<_, _> = provider.into_iter().collect();
   let again = ParseOptions::extended()
@@ -86,7 +93,7 @@ fn injected_edges_merge_in_name_order_without_copying_the_source() {
     .unwrap();
   assert_eq!(
     from_closure
-      .entry(0)
+      .entry(crate::EntryId::new(0))
       .unwrap()
       .dependencies()
       .get("beta")
@@ -174,7 +181,14 @@ fn staging_discards_overwritten_invalid_edges_and_filters_removals() {
       ("kept".into(), "workspace:~".into()),
     ]
   );
-  assert_eq!(lockfile.entry(0).unwrap().dependencies().len(), 2);
+  assert_eq!(
+    lockfile
+      .entry(crate::EntryId::new(0))
+      .unwrap()
+      .dependencies()
+      .len(),
+    2
+  );
 }
 
 #[test]
@@ -214,7 +228,7 @@ fn conflicts_are_detected_even_when_written_edges_are_unsorted() {
   );
   assert_eq!(
     hydrated
-      .entry(0)
+      .entry(crate::EntryId::new(0))
       .unwrap()
       .dependencies()
       .get("zeta")
@@ -224,7 +238,7 @@ fn conflicts_are_detected_even_when_written_edges_are_unsorted() {
   );
   assert_eq!(
     hydrated
-      .entry(0)
+      .entry(crate::EntryId::new(0))
       .unwrap()
       .dependencies()
       .get("beta")
@@ -266,7 +280,14 @@ fn missing_sources_invalid_edges_and_standard_lockfiles() {
     .unwrap()
     .with_workspace_edges_using(&never)
     .unwrap();
-  assert_eq!(lockfile.entry(0).unwrap().dependencies().len(), 0);
+  assert_eq!(
+    lockfile
+      .entry(crate::EntryId::new(0))
+      .unwrap()
+      .dependencies()
+      .len(),
+    0
+  );
 }
 
 #[test]
@@ -307,7 +328,7 @@ fn segments_are_planned_in_parallel_and_committed_in_file_order() {
     let expected = format!("workspace:packages/app{i}");
     assert_eq!(
       lockfile
-        .entry(i)
+        .entry(crate::EntryId::from_usize(i))
         .unwrap()
         .dependencies()
         .get("local")

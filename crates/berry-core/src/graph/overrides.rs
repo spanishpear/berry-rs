@@ -302,7 +302,7 @@ mod tests {
     );
     let locator = OverrideTarget("@scope/pkg@npm:2");
     assert_eq!(locator.as_locator().unwrap().ident().as_str(), "@scope/pkg");
-    assert_eq!(locator.as_locator().unwrap().reference(), "npm:2");
+    assert_eq!(locator.as_locator().unwrap().reference_str(), "npm:2");
     assert_eq!(
       locator.kind(),
       OverrideTargetKind::Locator(locator.as_locator().unwrap())
@@ -335,7 +335,10 @@ mod tests {
     assert_eq!(iter.next_back().unwrap().name(), "missing");
     let scoped = iter.next().unwrap();
     assert_eq!(scoped.ident().scope(), Some("@scope"));
-    assert_eq!(scoped.target().as_locator().unwrap().reference(), "npm:2");
+    assert_eq!(
+      scoped.target().as_locator().unwrap().reference_str(),
+      "npm:2"
+    );
     assert_eq!(iter.next().unwrap().name(), "alpha");
     assert_eq!(iter.next(), None);
     assert_eq!(iter.next_back(), None);

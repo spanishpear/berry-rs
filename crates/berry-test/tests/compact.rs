@@ -79,32 +79,47 @@ fn workspace_and_registry_resolutions_preserve_sources_and_written_values() {
   assert_eq!(lf.compact(), CompactFeatures::ALL);
   assert_eq!(lf.len(), 2);
   assert_eq!(
-    lf.entry(0).unwrap().resolution(),
+    lf.entry(berry::EntryId::new(0))
+      .unwrap()
+      .resolution()
+      .map(berry::ResolutionView::raw),
     Some("app@workspace:packages/app")
   );
   assert_eq!(
-    lf.entry(1).unwrap().resolution(),
+    lf.entry(berry::EntryId::new(1))
+      .unwrap()
+      .resolution()
+      .map(berry::ResolutionView::raw),
     Some("registry@npm:1.2.3")
   );
   assert_eq!(lf.source().as_ptr(), src.as_ptr());
   assert_eq!(
-    lf.entry(0).unwrap().resolution().unwrap().as_ptr(),
+    lf.entry(berry::EntryId::new(0))
+      .unwrap()
+      .resolution()
+      .unwrap()
+      .raw()
+      .as_ptr(),
     src[src.find("app@workspace:packages/app").unwrap()..].as_ptr()
   );
   assert_eq!(
-    lf.entry(0)
+    lf.entry(berry::EntryId::new(0))
       .unwrap()
-      .resolution_locator()
+      .resolution()
       .unwrap()
-      .reference(),
+      .locator()
+      .unwrap()
+      .reference_str(),
     "workspace:packages/app"
   );
   assert_eq!(
-    lf.entry(1)
+    lf.entry(berry::EntryId::new(1))
       .unwrap()
-      .resolution_locator()
+      .resolution()
       .unwrap()
-      .reference(),
+      .locator()
+      .unwrap()
+      .reference_str(),
     "npm:1.2.3"
   );
   view_consistency(&lf).unwrap();
@@ -116,7 +131,10 @@ fn workspace_and_registry_resolutions_preserve_sources_and_written_values() {
   );
   let lf = ParseOptions::extended().parse(&written).unwrap();
   assert_eq!(
-    lf.entry(1).unwrap().resolution(),
+    lf.entry(berry::EntryId::new(1))
+      .unwrap()
+      .resolution()
+      .map(berry::ResolutionView::raw),
     Some("registry@npm:written")
   );
   assert_eq!(lf.source(), written);
@@ -153,7 +171,11 @@ fn underivable_resolutions_are_located_and_buffers_recover() {
     assert_eq!(error.offset(), bad.find(name).unwrap());
     let recovered = opts.parse_with(&good, &mut buffers).unwrap();
     assert_eq!(
-      recovered.entry(1).unwrap().resolution(),
+      recovered
+        .entry(berry::EntryId::new(1))
+        .unwrap()
+        .resolution()
+        .map(berry::ResolutionView::raw),
       Some("registry@npm:1.2.3")
     );
     buffers = recovered.into_buffers();
@@ -163,8 +185,18 @@ fn underivable_resolutions_are_located_and_buffers_recover() {
     "",
   );
   let lf = opts.parse(&without).unwrap();
-  assert!(lf.entry(0).unwrap().resolution().is_none());
-  assert!(lf.entry(1).unwrap().resolution().is_none());
+  assert!(
+    lf.entry(berry::EntryId::new(0))
+      .unwrap()
+      .resolution()
+      .is_none()
+  );
+  assert!(
+    lf.entry(berry::EntryId::new(1))
+      .unwrap()
+      .resolution()
+      .is_none()
+  );
   let no_edges = good.replace("workspaceEdges, ", "");
   assert!(
     opts
@@ -185,7 +217,10 @@ fn injected_edges_agree_across_map_and_callback_adapters() {
     .unwrap()
     .with_workspace_edges_using(&edges)
     .unwrap();
-  let deps = hydrated.entry(0).unwrap().dependencies();
+  let deps = hydrated
+    .entry(berry::EntryId::new(0))
+    .unwrap()
+    .dependencies();
   assert_eq!(
     deps.iter().map(|d| d.ident().as_str()).collect::<Vec<_>>(),
     ["alpha", "registry", "zeta"]
@@ -193,7 +228,7 @@ fn injected_edges_agree_across_map_and_callback_adapters() {
   assert_eq!(deps.get("alpha").unwrap().range(), "workspace:^");
   assert_eq!(
     hydrated
-      .entry(0)
+      .entry(berry::EntryId::new(0))
       .unwrap()
       .peer_dependencies()
       .get("peer")
@@ -201,8 +236,15 @@ fn injected_edges_agree_across_map_and_callback_adapters() {
       .range(),
     "workspace:*"
   );
-  assert_eq!(hydrated.entry(0).unwrap().virtuals().len(), 1);
-  let entry = hydrated.entry(0).unwrap();
+  assert_eq!(
+    hydrated
+      .entry(berry::EntryId::new(0))
+      .unwrap()
+      .virtuals()
+      .len(),
+    1
+  );
+  let entry = hydrated.entry(berry::EntryId::new(0)).unwrap();
   let id = entry
     .dependency_overrides()
     .get("registry")
@@ -254,7 +296,7 @@ fn manifest_precedence_and_in_memory_adapters_agree() {
   let expected = ["alpha", "registry", "shared", "zeta"];
   assert_eq!(
     with_manifest
-      .entry(0)
+      .entry(berry::EntryId::new(0))
       .unwrap()
       .dependencies()
       .iter()
@@ -264,7 +306,7 @@ fn manifest_precedence_and_in_memory_adapters_agree() {
   );
   assert_eq!(
     with_manifest
-      .entry(0)
+      .entry(berry::EntryId::new(0))
       .unwrap()
       .dependencies()
       .get("shared")
@@ -274,7 +316,7 @@ fn manifest_precedence_and_in_memory_adapters_agree() {
   );
   assert!(
     with_manifest
-      .entry(0)
+      .entry(berry::EntryId::new(0))
       .unwrap()
       .dependencies()
       .get("removed")
@@ -282,7 +324,7 @@ fn manifest_precedence_and_in_memory_adapters_agree() {
   );
   assert!(
     with_manifest
-      .entry(0)
+      .entry(berry::EntryId::new(0))
       .unwrap()
       .dependencies()
       .get("peerOnly")
