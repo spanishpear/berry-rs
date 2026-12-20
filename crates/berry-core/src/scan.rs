@@ -31,7 +31,59 @@ pub enum Outcome {
   Failed(Error),
 }
 
-/// Scan the entries starting in `[start, stop)` of `b` into `ix`.
+/// Monomorphized sink for physical entry start offsets during scanning.
+///
+/// [`NoCapture`] is a zero-sized no-op so the default scan loop compiles with
+/// zero extra instructions, branches, or register pressure.
+pub trait SpanSink {
+  /// Record the start byte offset of an entry that was just committed.
+  fn record_start(&mut self, pos: ByteOffset);
+
+  /// Record the segment's final valid end offset once the loop terminates.
+  fn finish_end(&mut self, end: ByteOffset);
+}
+
+/// Zero-cost span sink for the default parse path.
+pub struct NoCapture;
+
+impl SpanSink for NoCapture {
+  #[inline]
+  fn record_start(&mut self, _pos: ByteOffset) {}
+
+  #[inline]
+  fn finish_end(&mut self, _end: ByteOffset) {}
+}
+
+/// Opt-in span sink writing entry start offsets plus a final end sentinel into
+/// a disjoint [`Table`] of [`ByteOffset`] values.
+pub struct Capture<'w> {
+  starts: Table<'w, ByteOffset>,
+}
+
+impl<'w> Capture<'w> {
+  /// Wrap a freshly opened segment span table.
+  #[inline]
+  pub const fn new(starts: Table<'w, ByteOffset>) -> Self {
+    Self { starts }
+  }
+}
+
+impl SpanSink for Capture<'_> {
+  #[inline]
+  fn record_start(&mut self, pos: ByteOffset) {
+    self.starts.push(pos);
+  }
+
+  #[inline]
+  fn finish_end(&mut self, end: ByteOffset) {
+    if self.starts.len() > 0 {
+      self.starts.push(end);
+    }
+  }
+}
+
+/// Scan the entries starting in `[start, stop)` of `b` into `ix` without
+/// capturing physical source spans.
 ///
 /// An entry whose header starts before `stop` is scanned to completion even
 /// when its body runs past `stop`.
@@ -42,27 +94,46 @@ pub fn scan_range(
   ix: &mut Index<'_>,
   graph_enabled: bool,
 ) -> Outcome {
-  scan_loop::<DefaultMask>(b, start, stop, ix, graph_enabled)
+  scan_loop::<DefaultMask, NoCapture>(b, start, stop, ix, graph_enabled, &mut NoCapture)
 }
 
-/// Generic entry-scanning loop parameterized over the 64-byte structural classifier.
-#[inline]
-fn scan_loop<M: Mask64>(
+/// Scan the entries starting in `[start, stop)` of `b` into `ix` while
+/// recording physical start offsets and an end sentinel into `spans`.
+pub fn scan_range_capture(
   b: &[u8],
   start: ByteOffset,
   stop: ByteOffset,
   ix: &mut Index<'_>,
   graph_enabled: bool,
+  spans: &mut Capture<'_>,
+) -> Outcome {
+  scan_loop::<DefaultMask, Capture<'_>>(b, start, stop, ix, graph_enabled, spans)
+}
+
+/// Generic entry-scanning loop parameterized over the 64-byte structural
+/// classifier and the compile-time [`SpanSink`].
+#[inline]
+fn scan_loop<M: Mask64, S: SpanSink>(
+  b: &[u8],
+  start: ByteOffset,
+  stop: ByteOffset,
+  ix: &mut Index<'_>,
+  graph_enabled: bool,
+  spans: &mut S,
 ) -> Outcome {
   let mut pos = start.as_usize();
   let stop = stop.as_usize();
   let mut win = PairWindow::<M>::new();
   while pos < stop {
-    match entry(b, pos, ix, graph_enabled, &mut win) {
+    match entry(b, pos, ix, graph_enabled, &mut win, spans) {
       Ok(next) => pos = next,
-      Err(end) => return end,
+      Err(end) => {
+        spans.finish_end(ByteOffset::from_usize(pos));
+        return end;
+      }
     }
   }
+  spans.finish_end(ByteOffset::from_usize(pos));
   Outcome::Reached(ByteOffset::from_usize(pos))
 }
 
@@ -186,12 +257,13 @@ struct EntryScalars {
 /// On `Err`, any side-table rows written while inspecting this entry remain
 /// unreferenced because no [`EntryRec`] is pushed.
 #[inline]
-fn entry<M: Mask64>(
+fn entry<M: Mask64, S: SpanSink>(
   b: &[u8],
   pos: usize,
   ix: &mut Index<'_>,
   graph_enabled: bool,
   win: &mut PairWindow<M>,
+  spans: &mut S,
 ) -> Result<usize, Outcome> {
   let stop = || Outcome::Stopped(ByteOffset::from_usize(pos));
   let (list, list_end, mut p) = key_line(b, pos, win).ok_or_else(stop)?;
@@ -279,6 +351,7 @@ fn entry<M: Mask64>(
     );
   }
   ix.entries.push(scalars.rec);
+  spans.record_start(ByteOffset::from_usize(pos));
   Ok(p)
 }
 
@@ -527,11 +600,14 @@ mod tests {
   fn every_field_of_an_entry() {
     let lf = parse(&format!("{ENTRY}\nnext@npm:1:\n  version: 2\n")).unwrap();
     assert_eq!((lf.len(), lf.remaining()), (2, ""));
-    let e = lf.entry(0).unwrap();
+    let e = lf.entry(crate::EntryId::new(0)).unwrap();
     let descs: Vec<_> = e.descriptors().iter().map(|d| d.to_string()).collect();
     assert_eq!(descs, ["@s/a@npm:^1.0.0", "@s/a@npm:^1.1.0"]);
     assert_eq!(e.version(), Some("1.1.0"));
-    assert_eq!(e.resolution(), Some("@s/a@npm:1.1.0"));
+    assert_eq!(
+      e.resolution().map(crate::ResolutionView::raw),
+      Some("@s/a@npm:1.1.0")
+    );
     let deps: Vec<_> = e.dependencies().iter().map(|d| d.to_string()).collect();
     assert_eq!(deps, ["b@npm:^2", "@s/c@npm:3"]);
     assert_eq!(e.peer_dependencies().get("d").unwrap().range(), "*");
@@ -549,7 +625,7 @@ mod tests {
     assert_eq!(e.language_name(), "node");
     assert_eq!(e.link_type(), crate::LinkType::Soft);
     assert_eq!(
-      lf.entry(1)
+      lf.entry(crate::EntryId::new(1))
         .unwrap()
         .descriptors()
         .first()
@@ -570,7 +646,8 @@ mod tests {
     )
     .unwrap();
     assert_eq!((lf.len(), lf.remaining()), (5, ""));
-    let [both, only, bare, multi, empty] = [0, 1, 2, 3, 4].map(|i| lf.entry(i).unwrap());
+    let [both, only, bare, multi, empty] =
+      [0, 1, 2, 3, 4].map(|i| lf.entry(crate::EntryId::new(i)).unwrap());
     // Yarn JSON-quotes values that are not plain scalars (e.g. multi-digest
     // SRI); SRI has no characters that need escapes, so stripping is decoding.
     assert_eq!(multi.integrity(), Some("sha512-q+Z/9w== sha1-AAAA"));
@@ -617,8 +694,17 @@ mod tests {
   #[test]
   fn wrapped_key_line() {
     let lf = parse("? \"w@npm:1, w@npm:2\"\n:\n  version: 1\n").unwrap();
-    assert_eq!(lf.entry(0).unwrap().descriptors().len(), 2);
-    assert_eq!(lf.entry(0).unwrap().version(), Some("1"));
+    assert_eq!(
+      lf.entry(crate::EntryId::new(0))
+        .unwrap()
+        .descriptors()
+        .len(),
+      2
+    );
+    assert_eq!(
+      lf.entry(crate::EntryId::new(0)).unwrap().version(),
+      Some("1")
+    );
   }
 
   #[test]
@@ -642,7 +728,7 @@ mod tests {
     let src = HEAD.replace("  cacheKey: 10\n", "  cacheKey: 10\n  instanceGraph: 1\n")
       + "a@npm:1:\n  originalDescriptors:\n    - a@npm:^1\n  virtuals:\n    first: {}\n  originalDescriptors:\n    - b@npm:^2\n  virtuals:\n    second: {}\n";
     let lf = ParseOptions::extended().parse(&src).unwrap();
-    let entry = lf.entry(0).unwrap();
+    let entry = lf.entry(crate::EntryId::new(0)).unwrap();
     assert_eq!(
       entry
         .original_descriptors()
@@ -763,16 +849,46 @@ mod tests {
        e@1:\n  languageName: \"node\"\n",
     )
     .unwrap();
-    assert_eq!(lf.entry(0).unwrap().language_name(), "unknown");
-    assert!(lf.entry(0).unwrap().peer_dependencies().is_empty());
-    assert!(lf.entry(0).unwrap().bin().is_empty());
-    assert!(lf.entry(0).unwrap().dependencies_meta().is_empty());
-    assert!(lf.entry(0).unwrap().peer_dependencies_meta().is_empty());
-    assert_eq!(lf.entry(0).unwrap().conditions(), None);
-    assert_eq!(lf.entry(1).unwrap().language_name(), "node");
-    assert_eq!(lf.entry(2).unwrap().language_name(), "unknown");
-    assert_eq!(lf.entry(3).unwrap().language_name(), "");
-    assert_eq!(lf.entry(4).unwrap().language_name(), "\"node\"");
+    assert_eq!(
+      lf.entry(crate::EntryId::new(0)).unwrap().language_name(),
+      "unknown"
+    );
+    assert!(
+      lf.entry(crate::EntryId::new(0))
+        .unwrap()
+        .peer_dependencies()
+        .is_empty()
+    );
+    assert!(lf.entry(crate::EntryId::new(0)).unwrap().bin().is_empty());
+    assert!(
+      lf.entry(crate::EntryId::new(0))
+        .unwrap()
+        .dependencies_meta()
+        .is_empty()
+    );
+    assert!(
+      lf.entry(crate::EntryId::new(0))
+        .unwrap()
+        .peer_dependencies_meta()
+        .is_empty()
+    );
+    assert_eq!(lf.entry(crate::EntryId::new(0)).unwrap().conditions(), None);
+    assert_eq!(
+      lf.entry(crate::EntryId::new(1)).unwrap().language_name(),
+      "node"
+    );
+    assert_eq!(
+      lf.entry(crate::EntryId::new(2)).unwrap().language_name(),
+      "unknown"
+    );
+    assert_eq!(
+      lf.entry(crate::EntryId::new(3)).unwrap().language_name(),
+      ""
+    );
+    assert_eq!(
+      lf.entry(crate::EntryId::new(4)).unwrap().language_name(),
+      "\"node\""
+    );
   }
 
   #[test]

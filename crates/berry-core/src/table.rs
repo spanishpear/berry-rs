@@ -12,7 +12,7 @@
 //! never touched. Borrowing initialized rows, shared or mutable, uses the
 //! invariant on [`Win`] to avoid copying them out of their windows.
 
-use crate::record::{EntryRec, ExtrasRec, GraphRec, MetaRec, NameRange, VirtualRec};
+use crate::record::{ByteOffset, EntryRec, ExtrasRec, GraphRec, MetaRec, NameRange, VirtualRec};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -550,6 +550,166 @@ impl SegTabs {
     self.deps.len = rows.len();
     self.deps.spill = rows;
     self.deps.spilled = true;
+  }
+}
+
+/// Number of entry start offsets (plus one end sentinel) to reserve for a
+/// chunk of `bytes` bytes when opt-in source span capture is enabled.
+pub const fn wanted_spans(bytes: usize) -> usize {
+  (bytes / 192 + 16) + 1
+}
+
+/// One segment's window into the opt-in physical source-span slab.
+///
+/// Unused (and zero-allocation) on the default `NoCapture` parse path.
+#[derive(Debug, Default)]
+pub struct SpanWin {
+  epoch: SlabEpoch,
+  win: Win<ByteOffset>,
+}
+
+impl SpanWin {
+  /// Clear this segment's recorded entry start offsets while retaining spill capacity.
+  #[inline]
+  pub fn clear(&mut self) {
+    self.win.clear();
+  }
+
+  /// Spill allocation bytes held by this window.
+  #[inline]
+  pub fn spill_bytes(&self) -> usize {
+    self.win.spill_bytes()
+  }
+
+  /// Whether this window overflowed into its spill `Vec`.
+  #[inline]
+  pub const fn is_spilled(&self) -> bool {
+    self.win.spilled
+  }
+
+  /// Open a mutable table over this segment's disjoint slice of `SpanWins`.
+  #[allow(clippy::needless_pass_by_value)]
+  pub fn open<'w>(&'w mut self, wins: SpanWins<'w>) -> Table<'w, ByteOffset> {
+    let ok = self.epoch.matches(wins.epoch);
+    let w = &mut self.win;
+    let window = if ok && wins.base == w.off && wins.slice.len() >= w.cap {
+      &mut wins.slice[..w.cap]
+    } else {
+      &mut []
+    };
+    Table::new(w, window)
+  }
+}
+
+/// Disjoint mutable windows over the opt-in [`SpanSlab`] for parallel chunk scans.
+pub struct SpanWins<'w> {
+  epoch: SlabEpoch,
+  base: usize,
+  slice: &'w mut [MaybeUninit<ByteOffset>],
+}
+
+impl SpanWins<'_> {
+  /// An empty window set (tables opened on it spill if written).
+  #[inline]
+  pub fn none() -> Self {
+    Self {
+      epoch: SlabEpoch::default(),
+      base: 0,
+      slice: &mut [],
+    }
+  }
+
+  /// Split before `at`'s window.
+  #[inline]
+  pub fn split_at(self, at: &SpanWin) -> (Self, Self) {
+    let k = at.win.off.saturating_sub(self.base).min(self.slice.len());
+    let (left, right) = self.slice.split_at_mut(k);
+    (
+      Self {
+        epoch: self.epoch,
+        base: self.base,
+        slice: left,
+      },
+      Self {
+        epoch: self.epoch,
+        base: self.base + k,
+        slice: right,
+      },
+    )
+  }
+}
+
+/// Parallel disjoint slab for opt-in physical entry start offsets (`Capture` mode only).
+///
+/// Each committed segment stores `entries + 1` offsets: the start byte offset
+/// of each committed entry followed by the segment's final end sentinel.
+#[derive(Default)]
+pub struct SpanSlab {
+  epoch: SlabEpoch,
+  cursor: usize,
+  data: Slab<ByteOffset>,
+}
+
+impl SpanSlab {
+  /// Reserve space for at least `want` offsets and reset window placement to 0.
+  pub fn begin(&mut self, want: usize) {
+    if !self.epoch.is_placed() || self.data.0.len() < want {
+      if self.data.0.len() < want {
+        self.data = Slab::with_len(want);
+      }
+      self.epoch = SlabEpoch::next();
+    }
+    self.cursor = 0;
+  }
+
+  /// Place the next window of up to `want` offsets into `win`.
+  pub fn place(&mut self, win: &mut SpanWin, want: usize) {
+    win.epoch = self.epoch;
+    let off = self.cursor;
+    win.win.off = off;
+    win.win.cap = want.min(self.data.0.len().saturating_sub(off));
+    win.win.clear();
+    self.cursor = off + win.win.cap;
+  }
+
+  /// Borrow the entire slab for splitting across parallel workers.
+  pub fn wins(&mut self) -> SpanWins<'_> {
+    SpanWins {
+      epoch: self.epoch,
+      base: 0,
+      slice: &mut self.data.0[..],
+    }
+  }
+
+  /// Borrow only `win`'s window (used during sequential stitch repair).
+  pub fn wins_for(&mut self, win: &SpanWin) -> SpanWins<'_> {
+    if win.epoch != self.epoch {
+      return SpanWins::none();
+    }
+    let w = &win.win;
+    SpanWins {
+      epoch: self.epoch,
+      base: w.off,
+      slice: self.data.0.get_mut(w.off..w.off + w.cap).unwrap_or(&mut []),
+    }
+  }
+
+  /// Borrow the initialized start offsets (plus trailing sentinel) for `win`.
+  #[inline]
+  pub fn get<'a>(&'a self, win: &'a SpanWin) -> &'a [ByteOffset] {
+    self.data.get(self.epoch, win.epoch, &win.win)
+  }
+
+  /// Mutably borrow the initialized offsets for `win` (used to adjust the EOF sentinel).
+  #[inline]
+  pub fn get_mut<'a>(&'a mut self, win: &'a mut SpanWin) -> &'a mut [ByteOffset] {
+    self.data.get_mut(self.epoch, win.epoch, &mut win.win)
+  }
+
+  /// Capacity in bytes of the backing slab allocation.
+  #[inline]
+  pub fn capacity_bytes(&self) -> usize {
+    self.data.0.capacity() * size_of::<ByteOffset>()
   }
 }
 

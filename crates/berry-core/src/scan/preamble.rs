@@ -17,16 +17,14 @@ pub struct Preamble {
   pub cache_key: Span,
   pub instance_graph: Option<InstanceGraphVersion>,
   pub compact: CompactFeatures,
+  /// Byte offset of `__metadata:` (immediately after the banner).
+  pub meta_start: ByteOffset,
   /// Byte offset of the first entry in the lockfile body (`b[body - 1] == b'\n'`).
   pub body: ByteOffset,
 }
 
 /// Parse the banner and `__metadata` block at the start of `b`.
-pub fn preamble(
-  b: &[u8],
-  options: ParseOptions,
-  require_standard_keys: bool,
-) -> Result<Preamble, Error> {
+pub fn preamble(b: &[u8], options: ParseOptions) -> Result<Preamble, Error> {
   if b.len() > MAX_INPUT_LEN {
     return Err(Error::new(ErrorKind::InputTooLarge, 0));
   }
@@ -40,9 +38,7 @@ pub fn preamble(
   }
   let (version_key, version) = metadata_value(b, &mut p).ok_or_else(bad)?;
   let (cache_key_key, cache_key) = metadata_value(b, &mut p).ok_or_else(bad)?;
-  if require_standard_keys
-    && (version_key.slice_bytes(b) != b"version" || cache_key_key.slice_bytes(b) != b"cacheKey")
-  {
+  if version_key.slice_bytes(b) != b"version" || cache_key_key.slice_bytes(b) != b"cacheKey" {
     return Err(bad());
   }
   let (instance_graph, compact_header) = optional_metadata(b, &mut p, options)?;
@@ -55,6 +51,7 @@ pub fn preamble(
     cache_key,
     instance_graph,
     compact,
+    meta_start: ByteOffset::from_usize(HEADER.len()),
     body: ByteOffset::from_usize(p),
   })
 }
@@ -78,6 +75,9 @@ fn optional_metadata(
     let (key, value) = metadata_value(b, p)
       .ok_or_else(|| Error::new(malformed_metadata_kind(b, start, options), start))?;
     match key.slice_bytes(b) {
+      b"version" | b"cacheKey" => {
+        return Err(Error::new(ErrorKind::InvalidMetadata, start));
+      }
       b"instanceGraph" if options.allows_instance_graph() => {
         if instance_graph.is_some() {
           return Err(Error::new(ErrorKind::InvalidMetadata, start));

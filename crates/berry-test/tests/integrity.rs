@@ -61,7 +61,10 @@ fn integrity_is_parsed_after_checksum_or_conditions() {
         (Some("10/f00d"), None),
       ]
     );
-    assert_eq!(lf.entry(1).unwrap().conditions(), Some("os=linux"));
+    assert_eq!(
+      lf.entry(berry::EntryId::new(1)).unwrap().conditions(),
+      Some("os=linux")
+    );
   }
 }
 

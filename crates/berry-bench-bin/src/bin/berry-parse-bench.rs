@@ -168,6 +168,10 @@ struct Args {
   #[arg(long, value_enum, default_value_t = Mode::Standard)]
   mode: Mode,
 
+  /// Enable opt-in physical per-entry source-span capture (`Capture` mode)
+  #[arg(long)]
+  source_spans: bool,
+
   /// Size of the rayon global pool (default: `RAYON_NUM_THREADS` or one
   /// thread per CPU); 1 makes every parse sequential
   #[arg(long)]
@@ -264,13 +268,17 @@ fn time_parse(
   buffers: &mut Buffers,
 ) -> (Vec<f64>, Vec<f64>) {
   let (api, chunk) = (args.api, args.chunk_target);
-  let options = args.mode.options();
+  let options = args.mode.options().source_spans(args.source_spans);
   let mut parse = Vec::with_capacity(iters);
   let mut drop_t = Vec::with_capacity(iters);
   for _ in 0..iters {
     let t = Instant::now();
     if let Some(target) = chunk {
-      let res = black_box(berry::__parse_chunked(black_box(text), target));
+      let res = black_box(berry::__parse_chunked_with(
+        black_box(text),
+        target,
+        options,
+      ));
       parse.push(t.elapsed().as_secs_f64());
       let t = Instant::now();
       drop(res);
@@ -321,8 +329,11 @@ fn walk(lockfile: &Lockfile<'_>) -> usize {
     for d in e.descriptors() {
       acc += d.ident().name().len() + d.range().len();
     }
-    acc += e.version().map_or(0, str::len) + e.resolution().map_or(0, str::len);
-    acc += e.resolution_locator().map_or(0, |l| l.reference().len());
+    acc += e.version().map_or(0, str::len) + e.resolution().map_or(0, |r| r.raw().len());
+    acc += e
+      .resolution()
+      .and_then(|r| r.locator().ok())
+      .map_or(0, |l| l.reference_str().len());
     acc += e.checksum().map_or(0, str::len) + e.conditions().map_or(0, str::len);
     acc += e.integrity().map_or(0, str::len);
     acc += e.language_name().len() + e.link_type() as usize;
@@ -368,7 +379,7 @@ struct StageTimes {
 
 /// Split one consumer run into stages (best of `reps` runs each).
 fn stage_times(text: &str, args: &Args, reps: usize) -> StageTimes {
-  let options = args.mode.options();
+  let options = args.mode.options().source_spans(args.source_spans);
   let mut buffers = Buffers::new();
   if args.api == Api::Reuse
     && args.chunk_target.is_none()
@@ -396,7 +407,14 @@ fn stage_times(text: &str, args: &Args, reps: usize) -> StageTimes {
         }
         Api::File => black_box(options.parse_file(&args.lockfile)).expect("stage parse"),
       },
-      |target| black_box(berry::__parse_chunked(black_box(text), target)).expect("stage parse"),
+      |target| {
+        black_box(berry::__parse_chunked_with(
+          black_box(text),
+          target,
+          options,
+        ))
+        .expect("stage parse")
+      },
     );
     best.parse_ms = best.parse_ms.min(t.elapsed().as_secs_f64() * 1e3);
     let t = Instant::now();
@@ -433,7 +451,7 @@ struct AllocReport {
 #[cfg(feature = "alloc-count")]
 fn alloc_report(text: &str, args: &Args) -> AllocReport {
   let (api, chunk) = (args.api, args.chunk_target);
-  let options = args.mode.options();
+  let options = args.mode.options().source_spans(args.source_spans);
   // For reuse, warm the buffers first: the steady state is measured.
   let mut buffers = Buffers::new();
   if api == Api::Reuse
@@ -445,7 +463,11 @@ fn alloc_report(text: &str, args: &Args) -> AllocReport {
   let before = counting::snapshot().live;
   counting::reset();
   let res = match (chunk, api) {
-    (Some(target), _) => black_box(berry::__parse_chunked(black_box(text), target)),
+    (Some(target), _) => black_box(berry::__parse_chunked_with(
+      black_box(text),
+      target,
+      options,
+    )),
     (None, Api::Str) => black_box(options.parse(black_box(text))),
     (None, Api::Reuse) => black_box(options.parse_with(black_box(text), &mut buffers)),
     (None, Api::Bytes) => black_box(options.parse_bytes(black_box(text.as_bytes()))),
@@ -485,7 +507,7 @@ fn main() {
     eprintln!("--chunk-target supports only --mode standard");
     std::process::exit(2);
   }
-  let options = args.mode.options();
+  let options = args.mode.options().source_spans(args.source_spans);
   if let Some(n) = args.threads
     && let Err(e) = rayon::ThreadPoolBuilder::new()
       .num_threads(n)
@@ -571,7 +593,7 @@ fn main() {
 
   if args.once {
     let res = if let Some(target) = args.chunk_target {
-      berry::__parse_chunked(black_box(&text), target)
+      berry::__parse_chunked_with(black_box(&text), target, options)
     } else {
       match args.api {
         Api::Str | Api::File => options.parse(black_box(&text)),
@@ -638,7 +660,7 @@ fn main() {
         continue;
       }
       let res = if let Some(target) = args.chunk_target {
-        berry::__parse_chunked(black_box(&s), target)
+        berry::__parse_chunked_with(black_box(&s), target, options)
       } else if args.api == Api::Bytes {
         options.parse_bytes(black_box(s.as_bytes()))
       } else {
@@ -827,14 +849,22 @@ mod mode_tests {
     assert_eq!(extended.remaining(), "");
     assert_eq!(extended.len(), 2);
     assert_eq!(
-      extended.entry(0).unwrap().resolution(),
+      extended
+        .entry(berry::EntryId::new(0))
+        .unwrap()
+        .resolution()
+        .map(berry::ResolutionView::raw),
       Some("app@workspace:packages/app")
     );
     assert_eq!(
-      extended.entry(1).unwrap().resolution(),
+      extended
+        .entry(berry::EntryId::new(1))
+        .unwrap()
+        .resolution()
+        .map(berry::ResolutionView::raw),
       Some("pkg@npm:1.2.3")
     );
-    let graph = extended.entry(1).unwrap();
+    let graph = extended.entry(berry::EntryId::new(1)).unwrap();
     assert_eq!(graph.original_descriptors().len(), 1);
     assert_eq!(graph.dependency_overrides().len(), 1);
     assert_eq!(graph.virtuals().len(), 1);

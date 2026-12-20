@@ -1,13 +1,16 @@
 //! The parsed lockfile: an owning [`Lockfile`] (the text, or a borrow of it,
-//! plus struct-of-arrays span tables) and its entry iterator.
+//! plus struct-of-arrays span tables) and its sequential and parallel entry iterators.
 
 use crate::error::Error;
+use crate::index::{Duplicate, DuplicatePolicy, Index};
 use crate::options::{CompactFeatures, InstanceGraphVersion, ParseOptions};
 use crate::pipeline::{self, Segment};
-use crate::record::{ArenaLen, ByteOffset, EntryRec, Text};
+use crate::record::{ArenaLen, ByteOffset, EntryId, EntryRec, MetadataBlock, SourceSpan, Text};
 use crate::scan::Preamble;
-use crate::table::{SegTabs, Slabs};
+use crate::table::{SegTabs, Slabs, SpanSlab};
 use crate::view::EntryView;
+use rayon::iter::plumbing::{Consumer, Producer, ProducerCallback, UnindexedConsumer, bridge};
+use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use std::fmt;
 use std::iter::FusedIterator;
 
@@ -70,6 +73,8 @@ impl Source<'_> {
 #[derive(Default)]
 pub struct Buffers {
   pub(crate) slabs: Slabs,
+  /// Opt-in physical entry start offsets (`Capture` mode only; unallocated by default).
+  pub(crate) span_slab: SpanSlab,
   pub(crate) segs: Vec<Segment>,
   /// Reusable storage for synthetic resolution and dependency text.
   pub(crate) arena: String,
@@ -88,6 +93,7 @@ impl Buffers {
   pub(crate) fn clear(&mut self) {
     for s in &mut self.segs {
       s.tabs.clear();
+      s.span_win.clear();
       s.derived = ArenaLen::ZERO;
     }
     self.text.clear();
@@ -102,10 +108,11 @@ impl fmt::Debug for Buffers {
       .field(
         "table_bytes",
         &(self.slabs.capacity_bytes()
+          + self.span_slab.capacity_bytes()
           + self
             .segs
             .iter()
-            .map(|s| s.tabs.spill_bytes())
+            .map(|s| s.tabs.spill_bytes() + s.span_win.spill_bytes())
             .sum::<usize>()),
       )
       .finish_non_exhaustive()
@@ -120,8 +127,7 @@ impl fmt::Debug for Buffers {
 ///   cacheKey: 10c0
 /// ```
 ///
-/// The values of the first and second lines, whatever their keys, with
-/// surrounding `"` stripped.
+/// The values of `version` and `cacheKey`, with surrounding `"` stripped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Metadata<'l> {
   /// The version of the lockfile
@@ -132,26 +138,40 @@ pub struct Metadata<'l> {
 
 /// A parsed Yarn Berry lockfile.
 ///
-/// Built by [`crate::parse`] / [`crate::parse_with`]. It owns its span tables
-/// (and, for file input, the text); every accessor returns views that borrow
-/// it. It is `Send + Sync`, so it can be shared across threads.
+/// Built by [`crate::parse`] / [`crate::parse_with`] / [`ParseOptions`]. It owns
+/// its span tables (and, for file input, the text); every accessor returns views
+/// that borrow it. It is `Send + Sync`, so it can be shared across threads.
 ///
 /// Entries are in file order. Parsing stops at the first text that is not an
 /// entry: [`remaining`](Self::remaining) is the unparsed rest (after
-/// whitespace), and a strict caller checks that it is empty.
+/// whitespace), and strict callers use [`ParseOptions::inspect`] +
+/// [`Report::require_complete`](crate::Report::require_complete) or
+/// [`ParseOptions::parse_strict`].
 pub struct Lockfile<'a> {
   src: Source<'a>,
   /// Derived text, in a distinct offset space after the source.
   pub(crate) arena: String,
   pre: Preamble,
+  meta_end: ByteOffset,
   /// The table buffers `segs` have their windows in.
   pub(crate) slabs: Slabs,
+  /// Opt-in physical entry start offsets (`Capture` mode only).
+  pub(crate) span_slab: SpanSlab,
+  captures_spans: bool,
   /// `segs[..used]` hold the entries, in order; the rest are spare storage.
   pub(crate) segs: Vec<Segment>,
   pub(crate) used: usize,
   len: usize,
   entries_end: ByteOffset,
   rest_offset: ByteOffset,
+}
+
+/// Compute an entry's physical [`SourceSpan`] from a segment's offset slice.
+#[inline]
+fn span_at(starts: &[ByteOffset], local_idx: usize) -> Option<SourceSpan> {
+  let start = starts.get(local_idx)?.as_usize();
+  let end = starts.get(local_idx + 1)?.as_usize();
+  Some(SourceSpan::from_offsets(start, end))
 }
 
 impl<'a> Lockfile<'a> {
@@ -181,6 +201,7 @@ impl<'a> Lockfile<'a> {
     let run = match pipeline::run(
       src.as_str(),
       &mut buffers.slabs,
+      &mut buffers.span_slab,
       &mut buffers.segs,
       plan,
       options,
@@ -205,6 +226,7 @@ impl<'a> Lockfile<'a> {
     let run = match pipeline::run_bytes(
       raw.as_ref(),
       &mut buffers.slabs,
+      &mut buffers.span_slab,
       &mut buffers.segs,
       pipeline::Plan::Auto,
       options,
@@ -254,7 +276,10 @@ impl<'a> Lockfile<'a> {
       src: into_source(carrier),
       arena: std::mem::take(&mut buffers.arena),
       pre: run.pre,
+      meta_end: run.meta_end,
       slabs: std::mem::take(&mut buffers.slabs),
+      span_slab: std::mem::take(&mut buffers.span_slab),
+      captures_spans: run.captures_spans,
       segs: std::mem::take(&mut buffers.segs),
       used: run.used,
       len: run.len,
@@ -272,6 +297,7 @@ impl<'a> Lockfile<'a> {
     };
     let mut b = Buffers {
       slabs: self.slabs,
+      span_slab: self.span_slab,
       segs: self.segs,
       arena: self.arena,
       text,
@@ -295,6 +321,27 @@ impl<'a> Lockfile<'a> {
       version: self.pre.version.get_src(src),
       cache_key: self.pre.cache_key.get_src(src),
     }
+  }
+
+  /// Physical byte span of the primary `__metadata:` block.
+  #[inline]
+  pub(crate) const fn primary_metadata_span(&self) -> SourceSpan {
+    SourceSpan::from_offsets(self.pre.meta_start.as_usize(), self.meta_end.as_usize())
+  }
+
+  /// Authoritative `__metadata:` block(s) with exact physical byte spans and
+  /// raw source bytes (excluding the 2-line banner comment).
+  pub fn metadata_blocks(&self) -> impl ExactSizeIterator<Item = MetadataBlock<'_>> {
+    let span = self.primary_metadata_span();
+    let raw = span.slice_bytes(self.source().as_bytes()).unwrap_or(&[]);
+    std::iter::once(MetadataBlock { span, raw })
+  }
+
+  /// Whether per-entry physical source spans were captured during parsing.
+  #[inline]
+  #[must_use]
+  pub const fn has_source_spans(&self) -> bool {
+    self.captures_spans
   }
 
   /// Embedded instance-graph schema version when explicitly declared.
@@ -347,6 +394,7 @@ impl<'a> Lockfile<'a> {
     Entries {
       text: self.text(),
       slabs: &self.slabs,
+      span_slab: self.captures_spans.then_some(&self.span_slab),
       segs: self.segs[..self.used].iter(),
       front: None,
       back: None,
@@ -354,9 +402,29 @@ impl<'a> Lockfile<'a> {
     }
   }
 
-  /// Entry `i`, in file order (`O(log segments)`).
+  /// Ordered parallel iterator over all entries, splitting directly at
+  /// segment/row boundaries without per-item binary search.
   #[must_use]
-  pub fn entry(&self, i: usize) -> Option<EntryView<'_>> {
+  pub fn par_entries(&self) -> ParEntries<'_> {
+    let segs = &self.segs[..self.used];
+    // Trim leading empty segments so `segs[0]` is always non-empty when `len > 0`.
+    let first_non_empty = segs
+      .iter()
+      .position(|seg| !self.slabs.entries(&seg.tabs).is_empty())
+      .unwrap_or(segs.len());
+    ParEntries {
+      text: self.text(),
+      slabs: &self.slabs,
+      span_slab: self.captures_spans.then_some(&self.span_slab),
+      segs: &segs[first_non_empty..],
+      len: self.len,
+    }
+  }
+
+  /// Look up an entry by its snapshot-scoped [`EntryId`] (`O(log segments)`).
+  #[must_use]
+  pub fn entry(&self, id: EntryId) -> Option<EntryView<'_>> {
+    let i = id.index();
     if i >= self.len {
       return None;
     }
@@ -367,8 +435,28 @@ impl<'a> Lockfile<'a> {
       .partition_point(|s| s.base.as_usize() <= i)
       .checked_sub(1)?;
     let seg = &segs[s];
-    let rec = self.slabs.entries(&seg.tabs).get(i - seg.base.as_usize())?;
-    Some(EntryView::new(self.text(), &self.slabs, &seg.tabs, rec))
+    let local = i - seg.base.as_usize();
+    let rec = self.slabs.entries(&seg.tabs).get(local)?;
+    let span = self
+      .captures_spans
+      .then(|| span_at(self.span_slab.get(&seg.span_win), local))
+      .flatten();
+    Some(EntryView::new(
+      self.text(),
+      &self.slabs,
+      &seg.tabs,
+      rec,
+      id,
+      span,
+    ))
+  }
+
+  /// Build an ordered posting [`Index`] over this lockfile, fusing cross-chunk
+  /// duplicate checks according to `policy`.
+  ///
+  /// A failed index build leaves this [`Lockfile`] untouched.
+  pub fn index(&self, policy: DuplicatePolicy) -> Result<Index<'_>, Duplicate> {
+    Index::build(self, policy)
   }
 
   /// Number of span tables that outgrew the window reserved for them and
@@ -377,7 +465,16 @@ impl<'a> Lockfile<'a> {
   #[doc(hidden)]
   #[must_use]
   pub fn __spills(&self) -> usize {
-    self.segs[..self.used].iter().map(|s| s.tabs.spills()).sum()
+    let base: usize = self.segs[..self.used].iter().map(|s| s.tabs.spills()).sum();
+    if self.captures_spans {
+      base
+        + self.segs[..self.used]
+          .iter()
+          .filter(|s| s.span_win.is_spilled())
+          .count()
+    } else {
+      base
+    }
   }
 
   /// Number of chunks the parse used (test hook, not part of the API).
@@ -414,6 +511,7 @@ impl fmt::Debug for Lockfile<'_> {
       .field("segments", &self.used)
       .field("entries_end", &self.entries_end.as_usize())
       .field("remaining_len", &self.remaining().len())
+      .field("captures_spans", &self.captures_spans)
       .finish_non_exhaustive()
   }
 }
@@ -426,17 +524,83 @@ impl<'l> IntoIterator for &'l Lockfile<'_> {
   }
 }
 
-type Run<'l> = (&'l SegTabs, std::slice::Iter<'l, EntryRec>);
+/// Active segment slice cursor for double-ended iteration over one segment's rows.
+#[derive(Clone)]
+struct SegRun<'l> {
+  tabs: &'l SegTabs,
+  rows: &'l [EntryRec],
+  starts: &'l [ByteOffset],
+  base: usize,
+  front: usize,
+  back: usize,
+}
+
+impl<'l> SegRun<'l> {
+  #[inline]
+  fn new(
+    slabs: &'l Slabs,
+    span_slab: Option<&'l SpanSlab>,
+    seg: &'l Segment,
+    start: usize,
+    end: usize,
+  ) -> Self {
+    let rows = slabs.entries(&seg.tabs);
+    let starts = span_slab.map_or(&[][..], |slab| slab.get(&seg.span_win));
+    Self {
+      tabs: &seg.tabs,
+      rows,
+      starts,
+      base: seg.base.as_usize(),
+      front: start,
+      back: end.min(rows.len()),
+    }
+  }
+
+  #[inline]
+  fn next_front(&mut self, text: Text<'l>, slabs: &'l Slabs) -> Option<EntryView<'l>> {
+    if self.front >= self.back {
+      return None;
+    }
+    let local = self.front;
+    self.front += 1;
+    let rec = &self.rows[local];
+    let id = EntryId::from_usize(self.base + local);
+    let span = if self.starts.is_empty() {
+      None
+    } else {
+      span_at(self.starts, local)
+    };
+    Some(EntryView::new(text, slabs, self.tabs, rec, id, span))
+  }
+
+  #[inline]
+  fn next_back(&mut self, text: Text<'l>, slabs: &'l Slabs) -> Option<EntryView<'l>> {
+    if self.front >= self.back {
+      return None;
+    }
+    self.back -= 1;
+    let local = self.back;
+    let rec = &self.rows[local];
+    let id = EntryId::from_usize(self.base + local);
+    let span = if self.starts.is_empty() {
+      None
+    } else {
+      span_at(self.starts, local)
+    };
+    Some(EntryView::new(text, slabs, self.tabs, rec, id, span))
+  }
+}
 
 /// Iterator over the entries of a [`Lockfile`], in file order.
 #[derive(Clone)]
 pub struct Entries<'l> {
   text: Text<'l>,
   slabs: &'l Slabs,
+  span_slab: Option<&'l SpanSlab>,
   /// Segments not yet entered from either end.
   segs: std::slice::Iter<'l, Segment>,
-  front: Option<Run<'l>>,
-  back: Option<Run<'l>>,
+  front: Option<SegRun<'l>>,
+  back: Option<SegRun<'l>>,
   remaining: usize,
 }
 
@@ -446,20 +610,23 @@ impl<'l> Iterator for Entries<'l> {
   #[inline]
   fn next(&mut self) -> Option<EntryView<'l>> {
     loop {
-      if let Some((ix, it)) = &mut self.front {
-        if let Some(rec) = it.next() {
+      if let Some(run) = &mut self.front {
+        if let Some(view) = run.next_front(self.text, self.slabs) {
           self.remaining -= 1;
-          return Some(EntryView::new(self.text, self.slabs, ix, rec));
+          return Some(view);
         }
         self.front = None;
       }
       if let Some(s) = self.segs.next() {
-        self.front = Some((&s.tabs, self.slabs.entries(&s.tabs).iter()));
+        let len = self.slabs.entries(&s.tabs).len();
+        if len > 0 {
+          self.front = Some(SegRun::new(self.slabs, self.span_slab, s, 0, len));
+        }
       } else {
-        let (ix, it) = self.back.as_mut()?;
-        let rec = it.next()?;
+        let run = self.back.as_mut()?;
+        let view = run.next_front(self.text, self.slabs)?;
         self.remaining -= 1;
-        return Some(EntryView::new(self.text, self.slabs, ix, rec));
+        return Some(view);
       }
     }
   }
@@ -473,20 +640,23 @@ impl<'l> Iterator for Entries<'l> {
 impl DoubleEndedIterator for Entries<'_> {
   fn next_back(&mut self) -> Option<Self::Item> {
     loop {
-      if let Some((ix, it)) = &mut self.back {
-        if let Some(rec) = it.next_back() {
+      if let Some(run) = &mut self.back {
+        if let Some(view) = run.next_back(self.text, self.slabs) {
           self.remaining -= 1;
-          return Some(EntryView::new(self.text, self.slabs, ix, rec));
+          return Some(view);
         }
         self.back = None;
       }
       if let Some(s) = self.segs.next_back() {
-        self.back = Some((&s.tabs, self.slabs.entries(&s.tabs).iter()));
+        let len = self.slabs.entries(&s.tabs).len();
+        if len > 0 {
+          self.back = Some(SegRun::new(self.slabs, self.span_slab, s, 0, len));
+        }
       } else {
-        let (ix, it) = self.front.as_mut()?;
-        let rec = it.next_back()?;
+        let run = self.front.as_mut()?;
+        let view = run.next_back(self.text, self.slabs)?;
         self.remaining -= 1;
-        return Some(EntryView::new(self.text, self.slabs, ix, rec));
+        return Some(view);
       }
     }
   }
@@ -503,6 +673,194 @@ impl fmt::Debug for Entries<'_> {
   }
 }
 
+/// Ordered parallel iterator over the entries of a [`Lockfile`].
+///
+/// Splits work directly at segment/row boundaries using a custom Rayon
+/// [`Producer`] rather than performing `O(log segments)` lookup per item.
+#[derive(Clone)]
+pub struct ParEntries<'l> {
+  text: Text<'l>,
+  slabs: &'l Slabs,
+  span_slab: Option<&'l SpanSlab>,
+  segs: &'l [Segment],
+  len: usize,
+}
+
+impl<'l> ParallelIterator for ParEntries<'l> {
+  type Item = EntryView<'l>;
+
+  fn drive_unindexed<C>(self, consumer: C) -> C::Result
+  where
+    C: UnindexedConsumer<Self::Item>,
+  {
+    bridge(self, consumer)
+  }
+
+  fn opt_len(&self) -> Option<usize> {
+    Some(self.len)
+  }
+}
+
+impl IndexedParallelIterator for ParEntries<'_> {
+  fn len(&self) -> usize {
+    self.len
+  }
+
+  fn drive<C>(self, consumer: C) -> C::Result
+  where
+    C: Consumer<Self::Item>,
+  {
+    bridge(self, consumer)
+  }
+
+  fn with_producer<CB>(self, callback: CB) -> CB::Output
+  where
+    CB: ProducerCallback<Self::Item>,
+  {
+    callback.callback(ParEntriesProducer {
+      text: self.text,
+      slabs: self.slabs,
+      span_slab: self.span_slab,
+      segs: self.segs,
+      start_in_first: 0,
+      len: self.len,
+    })
+  }
+}
+
+struct ParEntriesProducer<'l> {
+  text: Text<'l>,
+  slabs: &'l Slabs,
+  span_slab: Option<&'l SpanSlab>,
+  segs: &'l [Segment],
+  start_in_first: usize,
+  len: usize,
+}
+
+impl<'l> Producer for ParEntriesProducer<'l> {
+  type Item = EntryView<'l>;
+  type IntoIter = Entries<'l>;
+
+  fn into_iter(self) -> Self::IntoIter {
+    if self.len == 0 || self.segs.is_empty() {
+      return Entries {
+        text: self.text,
+        slabs: self.slabs,
+        span_slab: self.span_slab,
+        segs: [].iter(),
+        front: None,
+        back: None,
+        remaining: 0,
+      };
+    }
+    let first_global = self.segs[0].base.as_usize() + self.start_in_first;
+    let last_global = first_global + self.len - 1;
+    let last_seg_idx = self
+      .segs
+      .partition_point(|seg| seg.base.as_usize() <= last_global)
+      .saturating_sub(1);
+    let last_end = (last_global - self.segs[last_seg_idx].base.as_usize()) + 1;
+
+    if last_seg_idx == 0 {
+      let front = SegRun::new(
+        self.slabs,
+        self.span_slab,
+        &self.segs[0],
+        self.start_in_first,
+        last_end,
+      );
+      Entries {
+        text: self.text,
+        slabs: self.slabs,
+        span_slab: self.span_slab,
+        segs: [].iter(),
+        front: Some(front),
+        back: None,
+        remaining: self.len,
+      }
+    } else {
+      let first_len = self.slabs.entries(&self.segs[0].tabs).len();
+      let front = SegRun::new(
+        self.slabs,
+        self.span_slab,
+        &self.segs[0],
+        self.start_in_first,
+        first_len,
+      );
+      let back = SegRun::new(
+        self.slabs,
+        self.span_slab,
+        &self.segs[last_seg_idx],
+        0,
+        last_end,
+      );
+      Entries {
+        text: self.text,
+        slabs: self.slabs,
+        span_slab: self.span_slab,
+        segs: self.segs[1..last_seg_idx].iter(),
+        front: Some(front),
+        back: Some(back),
+        remaining: self.len,
+      }
+    }
+  }
+
+  fn split_at(self, index: usize) -> (Self, Self) {
+    if index == 0 {
+      let empty = Self {
+        text: self.text,
+        slabs: self.slabs,
+        span_slab: self.span_slab,
+        segs: &[],
+        start_in_first: 0,
+        len: 0,
+      };
+      return (empty, self);
+    }
+    if index >= self.len {
+      let empty = Self {
+        text: self.text,
+        slabs: self.slabs,
+        span_slab: self.span_slab,
+        segs: &[],
+        start_in_first: 0,
+        len: 0,
+      };
+      return (self, empty);
+    }
+    let first_global = self.segs[0].base.as_usize() + self.start_in_first;
+    let mid_global = first_global + index;
+    let split_seg = self
+      .segs
+      .partition_point(|seg| seg.base.as_usize() <= mid_global)
+      .saturating_sub(1);
+    let right_start = mid_global - self.segs[split_seg].base.as_usize();
+    let left_segs = if right_start == 0 {
+      &self.segs[..split_seg]
+    } else {
+      &self.segs[..=split_seg]
+    };
+    let left = Self {
+      text: self.text,
+      slabs: self.slabs,
+      span_slab: self.span_slab,
+      segs: left_segs,
+      start_in_first: self.start_in_first,
+      len: index,
+    };
+    let right = Self {
+      text: self.text,
+      slabs: self.slabs,
+      span_slab: self.span_slab,
+      segs: &self.segs[split_seg..],
+      start_in_first: right_start,
+      len: self.len - index,
+    };
+    (left, right)
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -515,6 +873,7 @@ mod tests {
     assert_send_sync::<Lockfile<'static>>();
     assert_send_sync::<EntryView<'static>>();
     assert_send_sync::<Entries<'static>>();
+    assert_send_sync::<ParEntries<'static>>();
     assert_send_sync::<Buffers>();
   };
 
@@ -561,25 +920,33 @@ mod tests {
     let mut buffers = Buffers::new();
     let good = format!("{HEAD}\"a@npm:1\":\n  dependencies:\n    b: npm:1\n");
     let lf = crate::parse_with(&good, &mut buffers).unwrap();
-    assert_eq!(lf.entry(0).unwrap().dependencies().len(), 1);
+    assert_eq!(lf.entry(EntryId::new(0)).unwrap().dependencies().len(), 1);
     buffers = lf.into_buffers();
     assert!(crate::parse_with("bad", &mut buffers).is_err());
     let lf = crate::parse_with(&good, &mut buffers).unwrap();
     assert_eq!(lf.len(), 1);
-    assert!(lf.entry(1).is_none());
+    assert!(lf.entry(EntryId::new(1)).is_none());
     assert_ne!(format!("{lf:?}"), "");
     assert_ne!(format!("{buffers:?}"), "");
   }
 
   #[test]
-  fn entries_iterate_both_ways() {
+  fn entries_iterate_both_ways_and_in_parallel() {
     let mut src = HEAD.to_owned();
     for i in 0..5 {
       let _ = write!(src, "\"a{i}@npm:1\":\n  version: {i}\n\n");
     }
-    let lf = crate::parse(&src).unwrap();
+    let lf = ParseOptions::standard()
+      .source_spans(true)
+      .parse(&src)
+      .unwrap();
     let fwd: Vec<_> = lf.entries().map(|e| e.version().unwrap()).collect();
     assert_eq!(fwd, ["0", "1", "2", "3", "4"]);
+    let par: Vec<_> = lf
+      .par_entries()
+      .map(|e| (e.id().as_u32(), e.version().unwrap()))
+      .collect();
+    assert_eq!(par, [(0, "0"), (1, "1"), (2, "2"), (3, "3"), (4, "4")]);
     let mut it = lf.entries();
     assert_eq!(it.len(), 5);
     assert_eq!(it.next_back().unwrap().version(), Some("4"));
@@ -588,7 +955,10 @@ mod tests {
     let rest: Vec<_> = it.rev().map(|e| e.version().unwrap()).collect();
     assert_eq!(rest, ["3", "2", "1"]);
     for (i, v) in fwd.iter().enumerate() {
-      assert_eq!(lf.entry(i).unwrap().version(), Some(*v));
+      assert_eq!(
+        lf.entry(EntryId::from_usize(i)).unwrap().version(),
+        Some(*v)
+      );
     }
     assert_eq!((&lf).into_iter().count(), 5);
   }

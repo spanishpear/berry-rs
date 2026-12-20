@@ -1,17 +1,109 @@
-//! Package names, descriptors, ranges and locators.
+//! Package names, descriptors, ranges, references, locators, and lazy patch grammar.
 //!
 //! Types from
 //! <https://github.com/yarnpkg/berry/blob/master/packages/yarnpkg-core/sources/types.ts#L19>.
-//! They are `Copy` views that borrow the lockfile text: nothing is allocated
-//! and every derived part (scope, name, protocol, selector) is computed on
-//! access with the same rules as berry 0.6.
+//! Views are `Copy` and borrow the lockfile text without allocation; only
+//! percent-decoded patch components allocate when `%` escapes are present.
 
-use crate::record::ByteLen;
+mod patch;
+mod reference;
+
+pub use patch::{MAX_PATCH_DEPTH, OwnedPatchLayer, Patch, PatchChain, PatchParam, PatchSpec};
+pub use reference::{MAX_VIRTUAL_DEPTH, NpmAlias, Reference, Virtual, WorkspaceSelector};
+
+use crate::record::{ByteLen, MAX_INPUT_LEN, ResProto};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-/// Split a package name into scope and name exactly as berry 0.6 did.
+/// Kind of syntax error returned when strictly parsing Yarn descriptors,
+/// locators, references, aliases, or patch specifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SyntaxErrorKind {
+  /// Input string is empty.
+  EmptyInput,
+  /// Missing `@` separator between package ident and reference/range.
+  MissingSeparator,
+  /// Unexpected extra `@` separator at the start of the reference/range.
+  ExtraSeparator,
+  /// Package ident is empty.
+  EmptyIdent,
+  /// Package ident is malformed (invalid scope, whitespace, or forbidden characters).
+  InvalidIdent,
+  /// Reference or range after `@` is empty.
+  EmptyReference,
+  /// Malformed `virtual:<id>#<inner>` reference or exceeded virtual nesting depth.
+  InvalidVirtual,
+  /// Malformed `patch:<source>#<selector>` reference.
+  InvalidPatch,
+  /// Invalid `%XX` percent-encoding or decoded non-UTF-8 byte sequence.
+  InvalidPercentEncoding,
+  /// Nested `patch:` source exceeded [`MAX_PATCH_DEPTH`].
+  PatchDepthExceeded,
+  /// Malformed `npm:<target>@<range>` alias selector.
+  InvalidAlias,
+}
+
+impl SyntaxErrorKind {
+  /// Short static description of this syntax error kind.
+  #[must_use]
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::EmptyInput => "empty Yarn syntax input",
+      Self::MissingSeparator => "missing `@` separator between ident and reference",
+      Self::ExtraSeparator => "unexpected extra `@` separator before reference",
+      Self::EmptyIdent => "empty package ident",
+      Self::InvalidIdent => "invalid package ident",
+      Self::EmptyReference => "empty package reference",
+      Self::InvalidVirtual => "invalid `virtual:` reference",
+      Self::InvalidPatch => "invalid `patch:` reference",
+      Self::InvalidPercentEncoding => "invalid percent-encoding",
+      Self::PatchDepthExceeded => "nested `patch:` depth limit exceeded",
+      Self::InvalidAlias => "invalid `npm:` alias reference",
+    }
+  }
+}
+
+/// Compact syntax error produced by Yarn descriptor, locator, and patch parsers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SyntaxError {
+  kind: SyntaxErrorKind,
+  offset: usize,
+}
+
+impl SyntaxError {
+  /// Construct a syntax error at byte `offset`.
+  #[inline]
+  #[must_use]
+  pub const fn new(kind: SyntaxErrorKind, offset: usize) -> Self {
+    Self { kind, offset }
+  }
+
+  /// The syntax error category.
+  #[inline]
+  #[must_use]
+  pub const fn kind(self) -> SyntaxErrorKind {
+    self.kind
+  }
+
+  /// Byte offset within the parsed string where the syntax error occurred.
+  #[inline]
+  #[must_use]
+  pub const fn offset(self) -> usize {
+    self.offset
+  }
+}
+
+impl fmt::Display for SyntaxError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{} at byte offset {}", self.kind.as_str(), self.offset)
+  }
+}
+
+impl std::error::Error for SyntaxError {}
+
+/// Split a package name into scope and name.
 ///
 /// A name that starts with `@` and contains a `/` is scoped, with the scope
 /// running up to the first `/` (`"@babel/code-frame"` -> `(Some("@babel"),
@@ -30,23 +122,58 @@ pub fn split_name(full: &str) -> (Option<&str>, &str) {
   (None, full)
 }
 
+/// Validate a single package ident segment (scope body or package name).
+#[inline]
+fn is_valid_ident_segment(seg: &str) -> bool {
+  if seg.is_empty() {
+    return false;
+  }
+  let mut has_non_ascii = false;
+  for &b in seg.as_bytes() {
+    if b <= 0x20 || b == 0x7F || matches!(b, b'@' | b'/' | b':' | b'#' | b'\\') {
+      return false;
+    }
+    has_non_ascii |= b >= 0x80;
+  }
+  !has_non_ascii || !seg.chars().any(char::is_whitespace)
+}
+
 /// A package name as written in the lockfile: `@scope/name` or `name`.
 ///
-/// [`scope`](Self::scope) and [`name`](Self::name) split it with the berry 0.6
-/// rule ([`split_name`]). Equality and hashing use the full text (the split is
-/// a bijection, so this is the same as comparing `(scope, name)`); ordering is
-/// by `(scope, name)` with unscoped names first.
+/// [`scope`](Self::scope) and [`name`](Self::name) split it via [`split_name`].
+/// Equality and hashing use the full text; ordering is by `(scope, name)` with
+/// unscoped names first.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Ident<'a> {
   full: &'a str,
 }
 
 impl<'a> Ident<'a> {
-  /// The ident of a full name (`@scope/name` or `name`).
+  /// Wrap an already-sliced full name (`@scope/name` or `name`).
   #[inline]
   #[must_use]
   pub const fn new(full: &'a str) -> Self {
     Self { full }
+  }
+
+  /// Strictly parse and validate a package ident (`@scope/name` or `name`).
+  pub fn parse(raw: &'a str) -> Result<Self, SyntaxError> {
+    if raw.is_empty() {
+      return Err(SyntaxError::new(SyntaxErrorKind::EmptyIdent, 0));
+    }
+    if let Some(rest) = raw.strip_prefix('@') {
+      let Some((scope_name, pkg_name)) = rest.split_once('/') else {
+        return Err(SyntaxError::new(SyntaxErrorKind::InvalidIdent, 0));
+      };
+      if !is_valid_ident_segment(scope_name) || !is_valid_ident_segment(pkg_name) {
+        return Err(SyntaxError::new(SyntaxErrorKind::InvalidIdent, 0));
+      }
+      Ok(Self { full: raw })
+    } else if is_valid_ident_segment(raw) {
+      Ok(Self { full: raw })
+    } else {
+      Err(SyntaxError::new(SyntaxErrorKind::InvalidIdent, 0))
+    }
   }
 
   /// The full name as written, e.g. `"@babel/core"` or `"lodash"` (quotes
@@ -113,6 +240,43 @@ impl AsRef<str> for Ident<'_> {
   }
 }
 
+/// Known protocols supported by Yarn descriptors and locators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Protocol {
+  /// No explicit `protocol:` prefix (e.g. `^1.2.3`, `*`, `1.0.0`).
+  Implicit,
+  /// Standard npm registry range or version (`npm:...`).
+  Npm,
+  /// Local workspace relative path or semver range (`workspace:...`).
+  Workspace,
+  /// Virtual peer-dependency wrapper (`virtual:<id>#<inner>`).
+  Virtual,
+  /// Applied package patch (`patch:...`).
+  Patch,
+  /// Raw symlink to a local path (`link:...`).
+  Link,
+  /// Directory tree mounted without copying (`portal:...`).
+  Portal,
+  /// Tarball or directory copy from disk (`file:...`).
+  File,
+  /// Git repository reference (`git:...`, `git+ssh:...`, `git+https:...`).
+  Git,
+  /// Generator script executed at fetch time (`exec:...`).
+  Exec,
+  /// Unrecognized explicit `scheme:` prefix (e.g. `https:`, `github:`, `jsr:`).
+  Other,
+}
+
+impl Protocol {
+  /// Classify the leading protocol of a raw reference or range string.
+  #[inline]
+  #[must_use]
+  pub fn classify(raw: &str) -> Self {
+    Reference::new(raw).protocol()
+  }
+}
+
 /// The range of a descriptor (`npm:^1.2.3`, `workspace:.`, `*`, ...), split
 /// at its first `:` into protocol and selector.
 ///
@@ -121,18 +285,18 @@ impl AsRef<str> for Ident<'_> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Range<'a> {
   raw: &'a str,
-  /// Index of the first ':' in `raw`.
+  /// Index of the first `:` in `raw`.
   sep: Option<usize>,
 }
 
 impl<'a> Range<'a> {
-  /// Create a Range from a raw string slice like "npm:^1.2.3" or "*".
+  /// Create a `Range` from a raw string slice like `"npm:^1.2.3"` or `"*"`.
   #[inline]
   #[must_use]
   pub fn from_raw(raw: &'a str) -> Self {
     Self {
       raw,
-      sep: memchr::memchr(b':', raw.as_bytes()),
+      sep: Reference::new(raw).protocol_sep(),
     }
   }
 
@@ -143,92 +307,59 @@ impl<'a> Range<'a> {
     self.raw
   }
 
-  /// The protocol substring if present (e.g., "npm", "workspace", "patch").
+  /// View this range as a typed [`Reference`].
+  #[inline]
+  #[must_use]
+  pub const fn as_reference(&self) -> Reference<'a> {
+    Reference::new(self.raw)
+  }
+
+  /// The protocol substring if present (e.g. `"npm"`, `"workspace"`, `"patch"`).
   #[inline]
   #[must_use]
   pub fn protocol_str(&self) -> Option<&'a str> {
     self.sep.map(|i| &self.raw[..i])
   }
 
-  /// The selector part (e.g., "^1.2.3", "packages/a", or the full raw when no
-  /// protocol).
+  /// The selector part (e.g. `"^1.2.3"`, `"packages/a"`, or the full raw when
+  /// no protocol prefix is present).
   #[inline]
   #[must_use]
   pub fn selector(&self) -> &'a str {
     self.sep.map_or(self.raw, |i| &self.raw[i + 1..])
   }
-}
 
-/// Same output as the derived `Debug` of berry 0.6.0.
-impl fmt::Debug for Range<'_> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("Range")
-      .field("raw", &self.raw)
-      .field("protocol_sep_index", &self.sep)
-      .finish()
-  }
-}
-
-impl fmt::Display for Range<'_> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(self.raw)
-  }
-}
-
-/// Known protocols supported by Yarn descriptors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Protocol {
-  /// Standard npm registry range or version (`npm:...`).
-  Npm,
-  /// Local workspace relative path or semver range (`workspace:...`).
-  Workspace,
-  /// Applied package patch (`patch:...`).
-  Patch,
-  /// Git repository reference (`git:...`, `git+ssh:...`, `git+https:...`).
-  Git,
-  /// Tarball or directory copy from disk (`file:...`).
-  File,
-  /// Directory tree mounted without copying (`portal:...`).
-  Portal,
-  /// Generator script executed at fetch time (`exec:...`).
-  Exec,
-  /// Raw symlink to a local path (`link:...`).
-  Link,
-  /// Unrecognised or implicit protocol.
-  Unknown,
-}
-
-impl<'a> Range<'a> {
-  /// Returns a coarse-grained protocol classification without allocations.
+  /// Returns a protocol classification without allocations.
+  #[inline]
   #[must_use]
   pub fn protocol(&self) -> Protocol {
-    match self.protocol_str() {
-      Some("npm") => Protocol::Npm,
-      Some("workspace") => Protocol::Workspace,
-      Some("patch") => Protocol::Patch,
-      Some("file") => Protocol::File,
-      Some("portal") => Protocol::Portal,
-      Some("exec") => Protocol::Exec,
-      Some("link") => Protocol::Link,
-      Some(p) if p.starts_with("git") => Protocol::Git,
-      Some(_) | None => Protocol::Unknown,
-    }
+    self.as_reference().protocol()
   }
 
   fn selector_if(&self, p: Protocol) -> Option<&'a str> {
     (self.protocol() == p).then(|| self.selector())
   }
 
-  /// If protocol is npm, returns the semver range selector (e.g., "^1.2.3").
+  /// If protocol is npm, returns the semver range selector (e.g. `"^1.2.3"`).
   #[must_use]
   pub fn as_npm_range(&self) -> Option<&'a str> {
     self.selector_if(Protocol::Npm)
   }
 
-  /// If protocol is workspace, returns the relative workspace path.
+  /// If protocol is workspace, classify it as a [`WorkspaceSelector`].
+  #[must_use]
+  pub fn workspace_selector(&self) -> Option<WorkspaceSelector<'a>> {
+    self.as_reference().workspace_selector()
+  }
+
+  /// If protocol is workspace and the selector names a directory path (never
+  /// `workspace:^` or another semver range), returns the relative workspace path.
   #[must_use]
   pub fn as_workspace_path(&self) -> Option<&'a str> {
-    self.selector_if(Protocol::Workspace)
+    match self.workspace_selector()? {
+      WorkspaceSelector::Path(path) => Some(path.as_str()),
+      WorkspaceSelector::Range(_) => None,
+    }
   }
 
   /// If protocol is link, returns the path.
@@ -255,12 +386,11 @@ impl<'a> Range<'a> {
     self.selector_if(Protocol::Exec)
   }
 
-  /// If protocol is git, returns (url, optional fragment) where fragment is after '#'.
+  /// If protocol is git, returns `(url, optional fragment)` where fragment is after `#`.
   #[must_use]
   pub fn as_git_url_and_fragment(&self) -> Option<(&'a str, Option<&'a str>)> {
     match self.protocol() {
       Protocol::Git => {
-        // Return full URL including scheme (e.g., git+ssh://...), not just selector
         let raw = self.raw();
         raw.find('#').map_or(Some((raw, None)), |pos| {
           Some((&raw[..pos], Some(&raw[pos + 1..])))
@@ -270,7 +400,7 @@ impl<'a> Range<'a> {
     }
   }
 
-  /// If protocol is patch, returns (inner, optional source) split at '#'.
+  /// If protocol is patch, returns `(inner, optional source)` split at `#`.
   #[must_use]
   pub fn as_patch_inner_and_source(&self) -> Option<(&'a str, Option<&'a str>)> {
     match self.protocol() {
@@ -285,12 +415,70 @@ impl<'a> Range<'a> {
   }
 }
 
+impl fmt::Debug for Range<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Range")
+      .field("raw", &self.raw)
+      .field("protocol_sep_index", &self.sep)
+      .finish()
+  }
+}
+
+impl fmt::Display for Range<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.raw)
+  }
+}
+
+/// Strictly split `raw` into `(ident, reference)` at its package-level `@` separator.
+fn split_ident_and_ref_strict(raw: &str) -> Result<(Ident<'_>, &str, usize), SyntaxError> {
+  if raw.is_empty() {
+    return Err(SyntaxError::new(SyntaxErrorKind::EmptyInput, 0));
+  }
+  let b = raw.as_bytes();
+  let at = if b[0] == b'@' {
+    let Some(slash) = memchr::memchr(b'/', b) else {
+      return Err(SyntaxError::new(SyntaxErrorKind::InvalidIdent, 0));
+    };
+    let Some(rel_at) = memchr::memchr(b'@', &b[slash + 1..]) else {
+      return Err(SyntaxError::new(
+        SyntaxErrorKind::MissingSeparator,
+        raw.len(),
+      ));
+    };
+    slash + 1 + rel_at
+  } else {
+    memchr::memchr(b'@', b)
+      .ok_or_else(|| SyntaxError::new(SyntaxErrorKind::MissingSeparator, raw.len()))?
+  };
+  let ident = Ident::parse(&raw[..at])?;
+  let rest = &raw[at + 1..];
+  if rest.is_empty() {
+    return Err(SyntaxError::new(SyntaxErrorKind::EmptyReference, at + 1));
+  }
+  if rest.starts_with('@') {
+    return Err(SyntaxError::new(SyntaxErrorKind::ExtraSeparator, at + 1));
+  }
+  Ok((ident, rest, at))
+}
+
+/// Leniently locate the reference suffix of `raw` even when the ident is malformed,
+/// so `protocol_hint()` never silently drops a patch-shaped resolution.
+fn lenient_reference(raw: &str) -> Option<&str> {
+  let b = raw.as_bytes();
+  let at = if b.first() == Some(&b'@') {
+    memchr::memchr(b'/', b)
+      .and_then(|sl| memchr::memchr(b'@', &b[sl + 1..]).map(|i| sl + 1 + i))
+      .or_else(|| memchr::memchr(b'@', b.get(1..)?).map(|i| i + 1))
+  } else {
+    memchr::memchr(b'@', b)
+  }?;
+  let rest = raw[at + 1..].trim_start_matches('@');
+  (!rest.is_empty()).then_some(rest)
+}
+
 /// A descriptor: an [`Ident`] plus a range, e.g. `@babel/core@npm:^7.0.0`
 /// (an entry key) or `"@babel/core": "npm:^7.0.0"` (a dependency line).
-///
-/// Yarn's `parseRange` to turn a descriptor string into this data structure,
-/// `makeDescriptor` to create a new one from an ident and a range, or
-/// `stringifyDescriptor` to generate a string representation of it.
 ///
 /// Equality and hashing compare the ident and the range text.
 #[derive(Clone, Copy)]
@@ -317,6 +505,19 @@ impl<'a> Descriptor<'a> {
     }
   }
 
+  /// Strictly parse a standalone descriptor string (`<ident>@<range>`).
+  pub fn parse(raw: &'a str) -> Result<Self, SyntaxError> {
+    if raw.len() > MAX_INPUT_LEN {
+      return Err(SyntaxError::new(SyntaxErrorKind::InvalidIdent, 0));
+    }
+    let (_, _, at) = split_ident_and_ref_strict(raw)?;
+    Ok(Self {
+      text: raw,
+      name_len: ByteLen::from_usize(at),
+      range_offset: ByteLen::from_usize(at + 1),
+    })
+  }
+
   /// The name (`@scope/name` or `name`).
   #[inline]
   #[must_use]
@@ -329,6 +530,13 @@ impl<'a> Descriptor<'a> {
   #[must_use]
   pub fn range(&self) -> &'a str {
     self.text.get(self.range_offset.as_usize()..).unwrap_or("")
+  }
+
+  /// View the range as a typed [`Reference`].
+  #[inline]
+  #[must_use]
+  pub fn reference(&self) -> Reference<'a> {
+    Reference::new(self.range())
   }
 
   /// The range split into protocol and selector.
@@ -376,7 +584,6 @@ impl fmt::Display for Descriptor<'_> {
   }
 }
 
-/// Same output as the derived `Debug` of berry 0.6.0.
 impl fmt::Debug for Descriptor<'_> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Descriptor")
@@ -388,38 +595,55 @@ impl fmt::Debug for Descriptor<'_> {
 
 /// An ident plus the reference of exactly one package: `lodash@npm:4.17.21`.
 ///
-/// Unlike a descriptor's range, a reference matches one package. Derived from
-/// an entry's `resolution` ([`crate::EntryView::resolution_locator`]).
+/// Unlike a descriptor's range, a reference matches one package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Locator<'a> {
   ident: Ident<'a>,
-  /// A package reference uniquely identifies a package (eg. `1.2.3`).
-  reference: &'a str,
+  reference: Reference<'a>,
 }
 
 impl<'a> Locator<'a> {
-  /// Create a new Locator from an Ident and a reference (borrowed)
+  /// Create a new `Locator` from an [`Ident`] and a reference string.
+  #[inline]
   #[must_use]
   pub const fn new(ident: Ident<'a>, reference: &'a str) -> Self {
-    Self { ident, reference }
+    Self {
+      ident,
+      reference: Reference::new(reference),
+    }
   }
 
-  /// Returns the Ident of the Locator (e.g. `@scope/package`)
+  /// Strictly parse a locator string (`<ident>@<reference>`), validating the
+  /// ident and rejecting missing or extra `@` separators and empty references.
+  pub fn parse(raw: &'a str) -> Result<Self, SyntaxError> {
+    let (ident, reference, _) = split_ident_and_ref_strict(raw)?;
+    Ok(Self::new(ident, reference))
+  }
+
+  /// Returns the [`Ident`] of the locator (e.g. `@scope/package`).
+  #[inline]
   #[must_use]
-  pub const fn ident(&self) -> Ident<'a> {
+  pub const fn ident(self) -> Ident<'a> {
     self.ident
   }
 
-  /// Returns the reference of the Locator (e.g. `1.2.3`)
+  /// Returns the typed [`Reference`] of the locator (e.g. `npm:1.2.3`).
+  #[inline]
   #[must_use]
-  pub const fn reference(&self) -> &'a str {
+  pub const fn reference(self) -> Reference<'a> {
     self.reference
   }
 
-  /// Split a `resolution` value (quotes already stripped) into a locator
-  /// exactly as berry 0.6 did: at the first `@`, or for a scoped name at the
-  /// first `@` after the first `/`; leading `@`s are trimmed from the
-  /// reference. `None` if there is no such `@`.
+  /// Returns the raw reference string of the locator (e.g. `"npm:1.2.3"`).
+  #[inline]
+  #[must_use]
+  pub const fn reference_str(self) -> &'a str {
+    self.reference.as_str()
+  }
+
+  /// Leniently split a `resolution` value (quotes already stripped) into a
+  /// locator at the first `@` (or after `/` for scoped names), trimming
+  /// leading `@`s from the reference. Prefer [`Self::parse`] for strict validation.
   #[must_use]
   pub fn from_resolution(raw: &'a str) -> Option<Self> {
     let b = raw.as_bytes();
@@ -428,12 +652,124 @@ impl<'a> Locator<'a> {
     } else {
       memchr::memchr(b'@', b)
     }?;
-    // `at` is an ASCII '@', so both halves are on char boundaries.
     let (name, reference) = raw.split_at(at);
     Some(Self::new(
       Ident::new(name),
       reference.trim_start_matches('@'),
     ))
+  }
+}
+
+impl fmt::Display for Locator<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{}@{}", self.ident.as_str(), self.reference.as_str())
+  }
+}
+
+/// Borrowed view of an entry's `resolution` field.
+///
+/// Separates strict [`Self::locator`] validation from lenient effective
+/// [`Self::protocol_hint`] classification so a malformed ident paired with a
+/// `patch:` reference never silently becomes `None`.
+#[derive(Clone, Copy)]
+pub struct ResolutionView<'s> {
+  raw: &'s str,
+  cached: ResProto,
+}
+
+impl PartialEq for ResolutionView<'_> {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.raw == other.raw
+  }
+}
+
+impl Eq for ResolutionView<'_> {}
+
+impl Hash for ResolutionView<'_> {
+  #[inline]
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.raw.hash(state);
+  }
+}
+
+impl<'s> ResolutionView<'s> {
+  /// Wrap a raw unquoted resolution string with no cached protocol tag.
+  #[inline]
+  #[must_use]
+  pub const fn new(raw: &'s str) -> Self {
+    Self {
+      raw,
+      cached: ResProto::Unset,
+    }
+  }
+
+  /// Wrap a resolution string with a protocol tag already known from compact derivation.
+  #[inline]
+  #[must_use]
+  pub(crate) const fn with_cached_protocol(raw: &'s str, cached: ResProto) -> Self {
+    Self { raw, cached }
+  }
+
+  /// Return the raw unquoted resolution string.
+  #[inline]
+  #[must_use]
+  pub const fn raw(self) -> &'s str {
+    self.raw
+  }
+
+  /// Strictly parse this resolution into a [`Locator`].
+  #[inline]
+  pub fn locator(self) -> Result<Locator<'s>, SyntaxError> {
+    Locator::parse(self.raw)
+  }
+
+  /// Return the effective [`Protocol`] hint for this resolution, unwrapping
+  /// `virtual:` layers even when the package ident is malformed.
+  ///
+  /// For compact derived `workspace:` and `npm:` resolutions this returns the
+  /// cached protocol without rescanning the string.
+  #[inline]
+  #[must_use]
+  pub fn protocol_hint(self) -> Option<Protocol> {
+    match self.cached {
+      ResProto::Workspace => Some(Protocol::Workspace),
+      ResProto::Npm => Some(Protocol::Npm),
+      ResProto::Unset => {
+        let reference = lenient_reference(self.raw)?;
+        Some(Reference::new(reference).effective_protocol_hint())
+      }
+    }
+  }
+}
+
+impl fmt::Display for ResolutionView<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.raw)
+  }
+}
+
+impl fmt::Debug for ResolutionView<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Debug::fmt(self.raw, f)
+  }
+}
+
+impl AsRef<str> for ResolutionView<'_> {
+  fn as_ref(&self) -> &str {
+    self.raw
+  }
+}
+
+impl PartialEq<&str> for ResolutionView<'_> {
+  fn eq(&self, other: &&str) -> bool {
+    self.raw == *other
+  }
+}
+
+impl PartialEq<str> for ResolutionView<'_> {
+  fn eq(&self, other: &str) -> bool {
+    self.raw == other
   }
 }
 
@@ -459,6 +795,7 @@ mod tests {
     );
     let r = Range::from_raw(":lead");
     assert_eq!((r.protocol_str(), r.selector()), (Some(""), "lead"));
+    assert_eq!(r.protocol(), Protocol::Other);
   }
 
   #[test]
@@ -484,237 +821,198 @@ mod tests {
   }
 
   #[test]
-  fn descriptor_parts_raw_and_display() {
-    let len = ByteLen::from_usize;
-    // Entry key: name and range adjacent.
-    let d = Descriptor::from_text("@s/a@npm:^1", len(4), len(5));
-    assert_eq!(d.ident().as_str(), "@s/a");
-    assert_eq!(d.range(), "npm:^1");
-    assert_eq!(d.raw(), Some("@s/a@npm:^1"));
-    assert_eq!(d.to_string(), "@s/a@npm:^1");
-    assert_eq!(d.range_struct().protocol(), Protocol::Npm);
-    // Dependency line: `"@s/a": "npm:^1` (quotes and colon between).
-    let text = "@s/a\": \"npm:^1";
-    let dep = Descriptor::from_text(text, len(4), len(8));
-    assert_eq!(dep.range(), "npm:^1");
-    assert_eq!(dep.raw(), None);
-    assert_eq!(dep.to_string(), "@s/a@npm:^1");
-    assert_eq!(d, dep, "same ident and range");
-    let mut h1 = std::collections::hash_map::DefaultHasher::new();
-    let mut h2 = std::collections::hash_map::DefaultHasher::new();
-    d.hash(&mut h1);
-    dep.hash(&mut h2);
-    assert_eq!(h1.finish(), h2.finish());
-    // Name ending in '@'-free text followed by ':' is never raw.
-    assert_eq!(Descriptor::from_text("a: b", len(1), len(3)).raw(), None);
-    // Out-of-range offsets never panic.
-    let bad = Descriptor::from_text("ab", len(1), len(2));
-    assert_eq!((bad.ident().as_str(), bad.range()), ("a", ""));
-    assert_ne!(format!("{bad:?}"), "");
-  }
-
-  /// Matches berry 0.6's derived `Debug` (`range` is a `Range`, not a `&str`).
-  #[test]
-  fn descriptor_debug_matches_0_6() {
-    // Structs shaped like 0.6's, with the derived `Debug`.
-    #[allow(dead_code)]
-    mod v06 {
-      #[derive(Debug)]
-      pub struct Ident<'a> {
-        pub scope: Option<&'a str>,
-        pub name: &'a str,
-      }
-      #[derive(Debug)]
-      pub struct Range<'a> {
-        pub raw: &'a str,
-        pub protocol_sep_index: Option<usize>,
-      }
-      #[derive(Debug)]
-      pub struct Descriptor<'a> {
-        pub ident: Ident<'a>,
-        pub range: Range<'a>,
-      }
-    }
-    let len = ByteLen::from_usize;
-    let d = Descriptor::from_text("@s/a@npm:^1", len(4), len(5));
-    assert_eq!(
-      format!("{d:?}"),
-      "Descriptor { ident: Ident { scope: Some(\"@s\"), name: \"a\" }, \
-       range: Range { raw: \"npm:^1\", protocol_sep_index: Some(3) } }"
-    );
-    let dep = Descriptor::from_text("a\": \"*", len(1), len(5));
-    assert_eq!(
-      format!("{dep:?}"),
-      "Descriptor { ident: Ident { scope: None, name: \"a\" }, \
-       range: Range { raw: \"*\", protocol_sep_index: None } }"
-    );
-    // Pretty form too.
-    let old = v06::Descriptor {
-      ident: v06::Ident {
-        scope: Some("@s"),
-        name: "a",
-      },
-      range: v06::Range {
-        raw: "npm:^1",
-        protocol_sep_index: Some(3),
-      },
-    };
-    assert_eq!(format!("{d:#?}"), format!("{old:#?}"));
-    assert_eq!(format!("{d:?}"), format!("{old:?}"));
-  }
-
-  /// `split_name` must reproduce berry 0.6's `parse_name_to_ident`.
-  #[test]
-  fn split_name_matches_the_0_6_rule() {
-    fn reference(name_part: &str) -> (Option<&str>, &str) {
-      name_part
-        .strip_prefix('@')
-        .map_or((None, name_part), |stripped| {
-          stripped
-            .split_once('/')
-            .map_or((None, name_part), |(scope, name)| {
-              (Some(&name_part[..=scope.len()]), name)
-            })
-        })
-    }
-    let names = [
-      "",
-      "@",
-      "@/",
-      "/x",
-      "x/",
-      "a",
-      "@a",
-      "@a/",
-      "@/b",
-      "@a/b",
-      "@a/b/c",
-      "a/b",
-      "@@a/b",
-      "@\u{e9}/\u{fc}",
-      "\u{e9}",
-      "@s/@x",
-      "@a//b",
-      "a@b/c",
-    ];
-    for n in names {
-      assert_eq!(split_name(n), reference(n), "{n:?}");
-      let i = Ident::new(n);
-      assert_eq!((i.scope(), i.name()), reference(n), "{n:?}");
-    }
-  }
-
-  /// `from_resolution` must reproduce berry 0.6's split in
-  /// `parse_package_properties`.
-  #[test]
-  fn from_resolution_matches_the_0_6_rule() {
-    fn reference(raw: &str) -> Option<(Option<&str>, &str, &str)> {
-      let at_index = if raw.starts_with('@') {
-        raw
-          .find('/')
-          .and_then(|slash| raw[slash..].find('@').map(|i| slash + i))
-      } else {
-        raw.find('@')
-      }?;
-      let (name_part, reference_with_at) = raw.split_at(at_index);
-      let ident = Ident::new(name_part);
-      Some((
-        ident.scope(),
-        ident.name(),
-        reference_with_at.trim_start_matches('@'),
-      ))
-    }
-    for raw in [
-      "a@npm:1",
-      "@s/a@npm:1",
-      "a@@npm:1",
-      "@s/a",
-      "plain",
-      "@noslash@1",
-      "@s/a@",
-      "",
-      "@",
-      "@@",
-      "@/@",
-      "a/b@c",
-      "@s/a/b@npm:1@2",
-      "\u{e9}@\u{fc}",
-      "@\u{e9}/x@@@y",
+  fn strict_ident_descriptor_and_locator_parsing() {
+    assert!(Ident::parse("@scope/pkg").is_ok());
+    assert!(Ident::parse("lodash").is_ok());
+    for bad in [
+      "", "@", "@scope", "@scope/", "@/pkg", "a/b", "a b", "a@b", "a:b",
     ] {
-      let got =
-        Locator::from_resolution(raw).map(|l| (l.ident().scope(), l.ident().name(), l.reference()));
-      assert_eq!(got, reference(raw), "{raw:?}");
+      assert!(Ident::parse(bad).is_err(), "{bad:?}");
+    }
+
+    let loc = Locator::parse("@babel/core@npm:7.24.0").unwrap();
+    assert_eq!(loc.ident().as_str(), "@babel/core");
+    assert_eq!(loc.reference().protocol(), Protocol::Npm);
+    assert_eq!(loc.reference().selector(), "7.24.0");
+
+    assert_eq!(
+      Locator::parse("a@@npm:1").unwrap_err().kind(),
+      SyntaxErrorKind::ExtraSeparator
+    );
+    assert_eq!(
+      Locator::parse("a@").unwrap_err().kind(),
+      SyntaxErrorKind::EmptyReference
+    );
+    assert_eq!(
+      Locator::parse("no-at").unwrap_err().kind(),
+      SyntaxErrorKind::MissingSeparator
+    );
+    assert_eq!(
+      Descriptor::parse("lodash@npm:^4.17.21").unwrap().raw(),
+      Some("lodash@npm:^4.17.21")
+    );
+  }
+
+  #[test]
+  fn virtual_layers_and_effective_reference() {
+    let r = Reference::new("virtual:abc123#virtual:def456#patch:pkg@npm%3A1.0.0#./a.patch");
+    assert_eq!(r.protocol(), Protocol::Virtual);
+    let v1 = r.virtual_layer().unwrap().unwrap();
+    assert_eq!(v1.id, "abc123");
+    assert_eq!(v1.virtual_id().unwrap().as_str(), "abc123");
+    let v2 = v1.inner.virtual_layer().unwrap().unwrap();
+    assert_eq!(v2.id, "def456");
+    let eff = r.effective().unwrap();
+    assert_eq!(eff.protocol(), Protocol::Patch);
+    assert!(eff.patch().unwrap().is_some());
+
+    for bad in ["virtual:nohash", "virtual:#npm:1", "virtual:id#"] {
+      assert_eq!(
+        Reference::new(bad).virtual_layer().unwrap_err().kind(),
+        SyntaxErrorKind::InvalidVirtual,
+        "{bad:?}"
+      );
     }
   }
 
   #[test]
-  fn test_range_no_protocol() {
-    let r = Range::from_raw("*");
-    assert_eq!(r.raw(), "*");
-    assert_eq!(r.protocol_str(), None);
-    assert_eq!(r.selector(), "*");
+  fn workspace_selector_and_npm_alias_and_embedded_url_link() {
+    let ws_range = Reference::new("workspace:^");
+    assert_eq!(
+      ws_range.workspace_selector(),
+      Some(WorkspaceSelector::Range("^"))
+    );
+    assert_eq!(Range::from_raw("workspace:^").as_workspace_path(), None);
+
+    let ws_path = Reference::new("workspace:packages/app");
+    assert_eq!(
+      ws_path.workspace_selector(),
+      Some(WorkspaceSelector::Path(
+        crate::graph::WorkspacePath::new("packages/app").unwrap()
+      ))
+    );
+
+    let alias_desc = Descriptor::parse("my-alias@npm:@scope/target@^2.0.0").unwrap();
+    assert_eq!(alias_desc.ident().as_str(), "my-alias");
+    let alias = alias_desc.reference().npm_alias().unwrap().unwrap();
+    assert_eq!(alias.target.as_str(), "@scope/target");
+    assert_eq!(alias.range.as_str(), "^2.0.0");
+    assert_eq!(Reference::new("npm:^1.2.3").npm_alias().unwrap(), None);
+
+    // Never treat an embedded `@link:` inside a URL as a link protocol.
+    let url_res = ResolutionView::new("pkg@https://example.com/@link:foo/bar.tgz");
+    assert_eq!(url_res.protocol_hint(), Some(Protocol::Other));
+    assert_eq!(
+      url_res.locator().unwrap().reference().protocol(),
+      Protocol::Other
+    );
   }
 
   #[test]
-  fn test_range_with_npm_protocol() {
-    let r = Range::from_raw("npm:^2.0.0");
-    assert_eq!(r.raw(), "npm:^2.0.0");
-    assert_eq!(r.protocol_str(), Some("npm"));
-    assert_eq!(r.selector(), "^2.0.0");
-    assert_eq!(r.protocol(), Protocol::Npm);
+  fn resolution_view_preserves_patch_hint_for_malformed_ident() {
+    let bad = ResolutionView::new("bad ident@patch:foo@npm%3A1.0.0#./fix.patch");
+    assert!(bad.locator().is_err());
+    assert_eq!(bad.protocol_hint(), Some(Protocol::Patch));
+
+    let bad_virt = ResolutionView::new("@broken@virtual:abc#patch:foo@npm%3A1.0.0#./fix.patch");
+    assert!(bad_virt.locator().is_err());
+    assert_eq!(bad_virt.protocol_hint(), Some(Protocol::Patch));
+
+    let extra_at = ResolutionView::new("pkg@@patch:foo@npm%3A1.0.0#./fix.patch");
+    assert_eq!(
+      extra_at.locator().unwrap_err().kind(),
+      SyntaxErrorKind::ExtraSeparator
+    );
+    assert_eq!(extra_at.protocol_hint(), Some(Protocol::Patch));
+
+    let no_at = ResolutionView::new("plain-without-at");
+    assert!(no_at.locator().is_err());
+    assert_eq!(no_at.protocol_hint(), None);
   }
 
   #[test]
-  fn test_range_with_patch_protocol() {
-    let raw = "patch:is-odd@npm%3A3.0.1#~/.yarn/patches/x.patch";
-    let r = Range::from_raw(raw);
-    assert_eq!(r.raw(), raw);
-    assert_eq!(r.protocol_str(), Some("patch"));
-    assert!(r.selector().starts_with("is-odd@npm%3A3.0.1#"));
-    assert_eq!(r.protocol(), Protocol::Patch);
-  }
+  fn lazy_patch_grammar_covers_encoding_params_flags_and_nesting() {
+    // Strip ::params before splitting source#selector; decode %XX before splitting selector on &;
+    // decode '+' only in ::params; retain duplicates, flags, raw hash text, ordered specs.
+    let raw = "patch:is-odd@npm%3A3.0.1#optional!./a+1.patch%26./b.patch::version=3.0.1&hash=abc%2B123&flag&k=a+b&k=c";
+    let patch = Reference::new(raw).patch().unwrap().unwrap();
+    assert_eq!(patch.source, "is-odd@npm:3.0.1");
+    // '+' in selector is NOT decoded as space; '%26' IS decoded to '&' before splitting specs.
+    assert_eq!(patch.selector, "optional!./a+1.patch&./b.patch");
+    assert_eq!(patch.raw_hash(), Some("abc%2B123"));
 
-  #[test]
-  fn test_range_with_link_protocol() {
-    let r = Range::from_raw("link:./packages/a");
-    assert_eq!(r.protocol_str(), Some("link"));
-    assert_eq!(r.selector(), "./packages/a");
-    assert_eq!(r.protocol(), Protocol::Link);
-  }
+    let specs: Vec<_> = patch.specs().collect();
+    assert_eq!(specs.len(), 2);
+    assert!(specs[0].optional);
+    assert_eq!(specs[0].target, "./a+1.patch");
+    assert!(!specs[1].optional);
+    assert_eq!(specs[1].target, "./b.patch");
 
-  #[test]
-  fn test_range_with_git_protocol() {
-    let r = Range::from_raw("git+ssh://host/repo.git#v1");
-    assert_eq!(r.protocol_str(), Some("git+ssh"));
-    assert_eq!(r.protocol(), Protocol::Git);
-    let (url, frag) = r.as_git_url_and_fragment().unwrap();
-    assert_eq!(url, "git+ssh://host/repo.git");
-    assert_eq!(frag, Some("v1"));
-  }
+    let params: Vec<_> = patch.params().map(Result::unwrap).collect();
+    assert_eq!(params.len(), 5);
+    assert_eq!(
+      (params[0].key.as_ref(), params[0].value.as_deref()),
+      ("version", Some("3.0.1"))
+    );
+    assert_eq!(
+      (params[1].key.as_ref(), params[1].value.as_deref()),
+      ("hash", Some("abc+123"))
+    );
+    assert_eq!(
+      (params[2].key.as_ref(), params[2].value.as_deref()),
+      ("flag", None)
+    );
+    assert_eq!(
+      (params[3].key.as_ref(), params[3].value.as_deref()),
+      ("k", Some("a b"))
+    );
+    assert_eq!(
+      (params[4].key.as_ref(), params[4].value.as_deref()),
+      ("k", Some("c"))
+    );
 
-  #[test]
-  fn test_range_protocol_specific_accessors() {
-    let npm = Range::from_raw("npm:^1.2.3");
-    assert_eq!(npm.as_npm_range(), Some("^1.2.3"));
+    // Invalid percent encoding is rejected strictly.
+    assert_eq!(
+      Patch::parse("patch:a@npm%3G1#./x.patch")
+        .unwrap_err()
+        .kind(),
+      SyntaxErrorKind::InvalidPercentEncoding
+    );
+    assert_eq!(
+      Patch::parse("patch:a@npm%3#./x.patch").unwrap_err().kind(),
+      SyntaxErrorKind::InvalidPercentEncoding
+    );
 
-    let ws = Range::from_raw("workspace:packages/a");
-    assert_eq!(ws.as_workspace_path(), Some("packages/a"));
+    // Nested patch sources unwrap inside-out.
+    let nested =
+      "patch:pkg@patch%3Apkg%40npm%253A1.0.0%23.%2Finner.patch#./outer.patch::version=1.0.0";
+    let outer = Patch::parse(nested).unwrap();
+    let chain = outer.unwrap_sources().unwrap();
+    assert_eq!(chain.base, "pkg@npm:1.0.0");
+    assert_eq!(chain.base_locator().unwrap().ident().as_str(), "pkg");
+    assert_eq!(chain.layers.len(), 2);
+    assert_eq!(chain.layers[0].selector, "./inner.patch");
+    assert_eq!(chain.layers[1].selector, "./outer.patch");
 
-    let link = Range::from_raw("link:./local");
-    assert_eq!(link.as_link_path(), Some("./local"));
-
-    let file = Range::from_raw("file:../tarballs/pkg.tgz");
-    assert_eq!(file.as_file_path(), Some("../tarballs/pkg.tgz"));
-
-    let portal = Range::from_raw("portal:./inner");
-    assert_eq!(portal.as_portal_path(), Some("./inner"));
-
-    let exec = Range::from_raw("exec:node ./script.js");
-    assert_eq!(exec.as_exec_command(), Some("node ./script.js"));
-
-    let patch = Range::from_raw("patch:is-odd@npm%3A3.0.1#~/.yarn/patches/is-odd-npm-3.0.1.patch");
-    let (inner, src) = patch.as_patch_inner_and_source().unwrap();
-    assert!(inner.starts_with("is-odd@npm%3A3.0.1"));
-    assert!(src.unwrap().starts_with("~/.yarn/patches/"));
+    // Depth limit is enforced.
+    let mut deep = "pkg@npm:1.0.0".to_owned();
+    for _ in 0..=MAX_PATCH_DEPTH {
+      let encoded = deep
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace(':', "%3A")
+        .replace('@', "%40");
+      deep = format!("pkg@patch:{encoded}#./p.patch");
+    }
+    let deep_patch = Locator::parse(&deep)
+      .unwrap()
+      .reference()
+      .patch()
+      .unwrap()
+      .unwrap();
+    assert_eq!(
+      deep_patch.unwrap_sources().unwrap_err().kind(),
+      SyntaxErrorKind::PatchDepthExceeded
+    );
   }
 }

@@ -131,7 +131,7 @@ fn entry_to_compare(entry: EntryView<'_>) -> CompareEntry {
   CompareEntry {
     descriptors,
     version: entry.version().map(String::from),
-    resolution: entry.resolution().map(String::from),
+    resolution: entry.resolution().map(|r| r.raw().to_owned()),
     language_name: entry.language_name().to_string(),
     link_type: match entry.link_type() {
       LinkType::Hard => "hard".to_string(),

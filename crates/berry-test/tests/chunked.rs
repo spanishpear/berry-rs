@@ -352,7 +352,7 @@ fn tables_that_outgrow_their_windows_match_sequential() {
   let want = sequential(&big);
   let lf = berry::parse(&big).unwrap();
   assert_eq!(lf.len(), 3);
-  let e = lf.entry(2).unwrap();
+  let e = lf.entry(berry::EntryId::new(2)).unwrap();
   assert_eq!(e.descriptors().len(), 300);
   assert_eq!(e.dependencies().len(), 2000);
   assert_eq!(e.peer_dependencies_meta().len(), 900);

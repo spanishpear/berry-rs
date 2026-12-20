@@ -11,9 +11,10 @@
 //! (and [`Dependencies::last_wins`]) give that same last-wins result.
 
 use crate::graph::{Overrides, Virtuals};
-use crate::ident::{Descriptor, Ident, Locator};
+use crate::ident::{Descriptor, Ident, ResolutionView};
 use crate::record::{
-  EntryRec, ExtrasRec, GraphRec, Language, MetaField, MetaRec, NameRange, PackedMeta, Text,
+  EntryId, EntryRec, ExtrasRec, GraphRec, Language, MetaField, MetaRec, NameRange, PackedMeta,
+  SourceSpan, Text,
 };
 use crate::table::{SegTabs, Slabs};
 use std::fmt;
@@ -87,6 +88,8 @@ pub struct EntryView<'l> {
   slabs: &'l Slabs,
   tabs: &'l SegTabs,
   rec: &'l EntryRec,
+  id: EntryId,
+  source_span: Option<SourceSpan>,
 }
 
 impl<'l> EntryView<'l> {
@@ -96,13 +99,44 @@ impl<'l> EntryView<'l> {
     slabs: &'l Slabs,
     tabs: &'l SegTabs,
     rec: &'l EntryRec,
+    id: EntryId,
+    source_span: Option<SourceSpan>,
   ) -> Self {
     Self {
       src,
       slabs,
       tabs,
       rec,
+      id,
+      source_span,
     }
+  }
+
+  /// Snapshot-scoped zero-based [`EntryId`] of this entry in file order.
+  #[inline]
+  #[must_use]
+  pub const fn id(self) -> EntryId {
+    self.id
+  }
+
+  /// Physical byte span of this entry in the original lockfile source, if
+  /// parsed with [`ParseOptions::source_spans(true)`](crate::ParseOptions::source_spans).
+  ///
+  /// Never addresses synthetic arena text.
+  #[inline]
+  #[must_use]
+  pub const fn source_span(self) -> Option<SourceSpan> {
+    self.source_span
+  }
+
+  /// Exact raw source bytes of this entry in the original lockfile source, if
+  /// parsed with [`ParseOptions::source_spans(true)`](crate::ParseOptions::source_spans).
+  ///
+  /// Never includes synthetic resolution or hydrated workspace text.
+  #[inline]
+  #[must_use]
+  pub fn raw_bytes(self) -> Option<&'l [u8]> {
+    self.source_span?.slice_bytes(self.src.src.as_bytes())
   }
 
   /// The entry's descriptors (the comma-separated key line), in order.
@@ -113,6 +147,12 @@ impl<'l> EntryView<'l> {
       src: self.src,
       items: self.rec.descs.slice(self.slabs.descs(self.tabs)),
     }
+  }
+
+  /// Borrow this entry's raw descriptor row slice for zero-copy indexing.
+  #[inline]
+  pub(crate) fn descriptor_rows(&self) -> (&'l [NameRange], Text<'l>) {
+    (self.rec.descs.slice(self.slabs.descs(self.tabs)), self.src)
   }
 
   /// Borrow this entry's cold [`ExtrasRec`], when present.
@@ -173,20 +213,15 @@ impl<'l> EntryView<'l> {
     self.rec.version.opt(self.src)
   }
 
-  /// `resolution`, quotes stripped.
+  /// `resolution`, quotes stripped, wrapped in a typed [`ResolutionView`].
   #[inline]
   #[must_use]
-  pub fn resolution(&self) -> Option<&'l str> {
-    self.rec.resolution.opt(self.src)
-  }
-
-  /// `resolution` split into ident and reference
-  /// ([`Locator::from_resolution`]); `None` without a resolution or without
-  /// an `@` to split at.
-  #[inline]
-  #[must_use]
-  pub fn resolution_locator(&self) -> Option<Locator<'l>> {
-    self.resolution().and_then(Locator::from_resolution)
+  pub fn resolution(&self) -> Option<ResolutionView<'l>> {
+    self
+      .rec
+      .resolution
+      .opt(self.src)
+      .map(|raw| ResolutionView::with_cached_protocol(raw, self.rec.flags.res_proto()))
   }
 
   /// `languageName` (raw value), `"unknown"` if absent.

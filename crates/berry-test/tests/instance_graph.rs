@@ -40,7 +40,7 @@ fn graph_views_preserve_order_duplicates_and_target_classification() {
   assert_eq!(lf.len(), 1);
   assert!(lf.has_instance_graph());
   assert_eq!(lf.remaining(), "");
-  let entry = lf.entry(0).unwrap();
+  let entry = lf.entry(berry::EntryId::new(0)).unwrap();
   assert_eq!(
     entry
       .original_descriptors()
@@ -89,7 +89,7 @@ fn graph_views_preserve_order_duplicates_and_target_classification() {
   );
   let locator = overrides.get("@scope/dep").unwrap().as_locator().unwrap();
   assert_eq!(locator.ident().as_str(), "@scope/dep");
-  assert_eq!(locator.reference(), "npm:2");
+  assert_eq!(locator.reference_str(), "npm:2");
   assert_eq!(
     overrides.get("raw").unwrap().kind(),
     OverrideTargetKind::Raw("virtual:")

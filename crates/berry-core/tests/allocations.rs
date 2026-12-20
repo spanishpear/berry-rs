@@ -121,6 +121,31 @@ fn parallel_parse_allocations(src: &str) {
   let ((allocs, reallocs), lockfile) = count(|| berry::parse_with(src, &mut buffers).unwrap());
   assert_eq!((allocs, reallocs), (0, 0), "recycled parallel parse");
   drop(lockfile);
+
+  // Capture mode adds exactly one disjoint span slab on a fresh parse and
+  // zero allocations when recycling buffers.
+  let capture = berry::ParseOptions::new().source_spans(true);
+  let ((allocs, reallocs), lockfile) = count(|| capture.parse(src).unwrap());
+  assert_eq!(lockfile.__segments(), k);
+  assert_eq!(lockfile.__spills(), 0, "capture mode must not spill");
+  assert_eq!(allocs, 10, "fresh parallel capture parse: {k} chunks");
+  assert_eq!(reallocs, 0, "fresh parallel capture parse: {k} chunks");
+  assert!(lockfile.has_source_spans());
+  drop(lockfile);
+
+  let mut cap_buffers = Buffers::new();
+  cap_buffers = capture
+    .parse_with(src, &mut cap_buffers)
+    .unwrap()
+    .into_buffers();
+  let ((allocs, reallocs), lockfile) = count(|| capture.parse_with(src, &mut cap_buffers).unwrap());
+  assert_eq!(
+    (allocs, reallocs),
+    (0, 0),
+    "recycled parallel capture parse"
+  );
+  assert!(lockfile.has_source_spans());
+  drop(lockfile);
 }
 
 /// High-core pools must parse every fixture and the large input without window
@@ -245,11 +270,19 @@ fn compact_parse_allocations(pools: &mut Vec<rayon::ThreadPool>) {
         assert_eq!(lockfile.source().len(), src.len());
         assert_eq!(lockfile.remaining(), "");
         assert_eq!(
-          lockfile.entry(0).unwrap().resolution(),
+          lockfile
+            .entry(berry::EntryId::new(0))
+            .unwrap()
+            .resolution()
+            .map(berry::ResolutionView::raw),
           Some("@scope/app0@workspace:packages/app0")
         );
         assert_eq!(
-          lockfile.entry(1).unwrap().resolution(),
+          lockfile
+            .entry(berry::EntryId::new(1))
+            .unwrap()
+            .resolution()
+            .map(berry::ResolutionView::raw),
           Some("@scope/pkg1@npm:1.2.3")
         );
         for (i, entry) in lockfile.entries().enumerate() {
@@ -258,7 +291,10 @@ fn compact_parse_allocations(pools: &mut Vec<rayon::ThreadPool>) {
           } else {
             format!("@scope/pkg{i}@npm:1.2.3")
           };
-          assert_eq!(entry.resolution(), Some(expected.as_str()));
+          assert_eq!(
+            entry.resolution().map(berry::ResolutionView::raw),
+            Some(expected.as_str())
+          );
         }
         assert_eq!(lockfile.__segments() > 1, threads > 1);
         buffers = lockfile.into_buffers();
@@ -280,7 +316,14 @@ fn workspace_hydration_allocation_scaling(pools: &mut Vec<rayon::ThreadPool>) {
   let lockfile = berry::ParseOptions::extended().parse(&src).unwrap();
   let ((allocs, reallocs), hydrated) =
     count(|| lockfile.with_workspace_edges_using(&provider).unwrap());
-  assert_eq!(hydrated.entry(0).unwrap().dependencies().len(), 1000);
+  assert_eq!(
+    hydrated
+      .entry(berry::EntryId::new(0))
+      .unwrap()
+      .dependencies()
+      .len(),
+    1000
+  );
   assert!(
     allocs + reallocs < 48,
     "hydrating 1000 edges allocated {allocs} times and reallocated {reallocs} times"

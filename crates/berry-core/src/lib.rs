@@ -55,10 +55,12 @@ mod error;
 mod file;
 mod graph;
 pub mod ident;
+mod index;
 mod lockfile;
 mod options;
 mod pipeline;
 mod record;
+mod report;
 mod scan;
 mod semver_range;
 mod table;
@@ -76,14 +78,24 @@ pub use graph::{
   VirtualInstance, VirtualIter, Virtuals, WorkspacePath, WorkspacePathError,
 };
 #[doc(inline)]
-pub use ident::{Descriptor, Ident, Locator, Protocol, Range};
+pub use ident::{
+  Descriptor, Ident, Locator, NpmAlias, OwnedPatchLayer, Patch, PatchChain, PatchParam, PatchSpec,
+  Protocol, Range, Reference, ResolutionView, SyntaxError, SyntaxErrorKind, Virtual,
+  WorkspaceSelector,
+};
 #[doc(inline)]
-pub use lockfile::{Buffers, Entries, Lockfile, Metadata};
+pub use index::{Duplicate, DuplicatePolicy, Index};
+#[doc(inline)]
+pub use lockfile::{Buffers, Entries, Lockfile, Metadata, ParEntries};
 #[doc(inline)]
 pub use options::{
   CompactFeatures, CompactParseError, InstanceGraphVersion, ParseOptions, PreambleMetadata,
   UnsupportedGraphVersion,
 };
+#[doc(inline)]
+pub use record::{EntryId, MetadataBlock, SourceSpan};
+#[doc(inline)]
+pub use report::{Diagnostic, DiagnosticKind, MAX_DIAGNOSTICS, PartialLockfile, Report};
 #[doc(inline)]
 pub use view::{
   BinIter, Bins, Dependencies, DependenciesMeta, DependencyIter, DependencyLookup, DependencyMeta,
