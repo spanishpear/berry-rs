@@ -5,16 +5,22 @@
 //! Views are `Copy` and borrow the lockfile text without allocation; only
 //! percent-decoded patch components allocate when `%` escapes are present.
 
+mod bindings;
+mod decoded_locator;
 mod patch;
 mod patch_base;
+mod path_reference;
 mod percent;
 mod reference;
 
+pub use bindings::{BindingKey, BindingParam, BindingValue, Bindings};
+pub use decoded_locator::DecodedLocator;
 pub use patch::{
   MAX_PATCH_DEPTH, OwnedPatchLayer, Patch, PatchChain, PatchDescriptor, PatchParam, PatchSpec,
-  PatchSpecs, package_name_from_key,
+  PatchSpecKind, PatchSpecs, package_name_from_key,
 };
 pub use patch_base::{PatchBase, PatchBaseBytes};
+pub use path_reference::{PathReference, ReferencePath};
 pub use percent::{percent_decode, percent_decode_query};
 pub use reference::{MAX_VIRTUAL_DEPTH, NpmAlias, Reference, Virtual, WorkspaceSelector};
 
@@ -23,6 +29,7 @@ use crate::record::{ByteLen, MAX_INPUT_LEN, ResProto};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use wide::i8x16;
 
 /// Kind of syntax error returned when strictly parsing Yarn descriptors,
 /// locators, references, aliases, or patch specifiers.
@@ -41,8 +48,10 @@ pub enum SyntaxErrorKind {
   InvalidIdent,
   /// Reference or range after `@` is empty.
   EmptyReference,
-  /// Malformed `virtual:<id>#<inner>` reference or exceeded virtual nesting depth.
+  /// Malformed `virtual:<id>#<inner>` reference.
   InvalidVirtual,
+  /// Nested `virtual:` reference exceeded [`MAX_VIRTUAL_DEPTH`].
+  VirtualDepthExceeded,
   /// Malformed `patch:<source>#<selector>` reference.
   InvalidPatch,
   /// Invalid `%XX` percent-encoding or decoded non-UTF-8 byte sequence.
@@ -51,6 +60,8 @@ pub enum SyntaxErrorKind {
   PatchDepthExceeded,
   /// Malformed `npm:<target>@<range>` alias selector.
   InvalidAlias,
+  /// Malformed `::` reference binding or empty `link:`/`portal:` path.
+  InvalidBinding,
 }
 
 impl SyntaxErrorKind {
@@ -65,10 +76,12 @@ impl SyntaxErrorKind {
       Self::InvalidIdent => "invalid package ident",
       Self::EmptyReference => "empty package reference",
       Self::InvalidVirtual => "invalid `virtual:` reference",
+      Self::VirtualDepthExceeded => "nested `virtual:` depth limit exceeded",
       Self::InvalidPatch => "invalid `patch:` reference",
       Self::InvalidPercentEncoding => "invalid percent-encoding",
       Self::PatchDepthExceeded => "nested `patch:` depth limit exceeded",
       Self::InvalidAlias => "invalid `npm:` alias reference",
+      Self::InvalidBinding => "invalid `::` reference binding",
     }
   }
 }
@@ -130,6 +143,86 @@ pub fn split_name(full: &str) -> (Option<&str>, &str) {
   (None, full)
 }
 
+/// Lookup table of valid ASCII package ident bytes (`0x21..=0x7E` excluding
+/// `@`, `/`, `:`, `#`, and `\`).
+const IS_VALID_ASCII_IDENT: [bool; 256] = {
+  let mut table = [false; 256];
+  let mut i = 0x21usize;
+  while i < 0x7F {
+    #[allow(clippy::cast_possible_truncation)]
+    let byte = i as u8;
+    table[i] = !matches!(byte, b'@' | b'/' | b':' | b'#' | b'\\');
+    i += 1;
+  }
+  table
+};
+
+/// Return a 16-bit mask where bit `k` is `1` iff `chunk[k]` is not a valid
+/// ASCII ident byte (`<= 0x20`, `>= 0x80`, `@`, `/`, `:`, `#`, `\`, or `0x7F`).
+#[inline]
+fn non_ident_mask_16(chunk: &[u8; 16]) -> u32 {
+  let v = i8x16::from(chunk.map(u8::cast_signed));
+  let bad = v.simd_lt(i8x16::splat(0x21))
+    | v.simd_eq(i8x16::splat(b'@'.cast_signed()))
+    | v.simd_eq(i8x16::splat(b'/'.cast_signed()))
+    | v.simd_eq(i8x16::splat(b':'.cast_signed()))
+    | v.simd_eq(i8x16::splat(b'#'.cast_signed()))
+    | v.simd_eq(i8x16::splat(b'\\'.cast_signed()))
+    | v.simd_eq(i8x16::splat(0x7F));
+  bad.to_bitmask()
+}
+
+/// Advance `i` across contiguous valid ASCII ident bytes using 16-byte SIMD
+/// (`wide::i8x16`), with an overlapping 16-byte tail load when `b.len() >= 16`
+/// and a scalar loop for shorter inputs.
+#[inline]
+fn scan_valid_ident_bytes(b: &[u8], mut i: usize) -> usize {
+  while let Some(chunk) = b.get(i..).and_then(<[u8]>::first_chunk::<16>) {
+    let mask = non_ident_mask_16(chunk);
+    if mask != 0 {
+      return i + mask.trailing_zeros() as usize;
+    }
+    i += 16;
+  }
+  if i < b.len()
+    && let Some(tail) = b.last_chunk::<16>()
+  {
+    let mask = non_ident_mask_16(tail) >> (i - (b.len() - 16));
+    return if mask != 0 {
+      i + mask.trailing_zeros() as usize
+    } else {
+      b.len()
+    };
+  }
+  while i < b.len() && IS_VALID_ASCII_IDENT[b[i] as usize] {
+    i += 1;
+  }
+  i
+}
+
+/// Returns `true` if `bytes` is empty, `"."`, or `".."`.
+#[inline]
+const fn is_empty_or_dot(bytes: &[u8]) -> bool {
+  matches!(bytes, [] | [b'.'] | [b'.', b'.'])
+}
+
+/// Scan a valid ASCII package ident (`@scope/name` or `name`) at the start of
+/// `b` and return its end byte offset, or `None` to fall back to the cold path.
+#[inline]
+fn scan_ascii_ident_end(b: &[u8]) -> Option<usize> {
+  if b[0] == b'@' {
+    let slash = scan_valid_ident_bytes(b, 1);
+    if b.get(slash) != Some(&b'/') || is_empty_or_dot(&b[1..slash]) {
+      return None;
+    }
+    let end = scan_valid_ident_bytes(b, slash + 1);
+    (!is_empty_or_dot(&b[slash + 1..end])).then_some(end)
+  } else {
+    let end = scan_valid_ident_bytes(b, 0);
+    (!is_empty_or_dot(&b[..end])).then_some(end)
+  }
+}
+
 /// Validate a single package ident segment (scope body or package name).
 ///
 /// Rejects empty segments, `.` and `..`, ASCII control/whitespace/delimiter
@@ -138,20 +231,21 @@ pub fn split_name(full: &str) -> (Option<&str>, &str) {
 #[inline]
 fn is_valid_ident_segment(seg: &str) -> bool {
   let bytes = seg.as_bytes();
-  if bytes.is_empty() || bytes == b"." || bytes == b".." {
+  if is_empty_or_dot(bytes) {
     return false;
   }
-  let mut non_ascii = 0u8;
+  let mut has_non_ascii = false;
   for &b in bytes {
-    if b <= 0x20 || b == 0x7F || matches!(b, b'@' | b'/' | b':' | b'#' | b'\\') {
+    if IS_VALID_ASCII_IDENT[b as usize] {
+      continue;
+    }
+    if b >= 0x80 {
+      has_non_ascii = true;
+    } else {
       return false;
     }
-    non_ascii |= b;
   }
-  if non_ascii < 0x80 {
-    return true;
-  }
-  !seg.chars().any(|c| c.is_whitespace() || c.is_control())
+  !has_non_ascii || !seg.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// A package name as written in the lockfile: `@scope/name` or `name`.
@@ -175,9 +269,18 @@ impl<'a> Ident<'a> {
   /// Strictly parse and validate a package ident (`@scope/name` or `name`).
   #[inline]
   pub fn parse(raw: &'a str) -> Result<Self, SyntaxError> {
-    if raw.is_empty() {
+    let b = raw.as_bytes();
+    if b.is_empty() {
       return Err(SyntaxError::new(SyntaxErrorKind::EmptyIdent, 0));
     }
+    if scan_ascii_ident_end(b) == Some(b.len()) {
+      return Ok(Self { full: raw });
+    }
+    Self::parse_slow(raw)
+  }
+
+  #[cold]
+  fn parse_slow(raw: &'a str) -> Result<Self, SyntaxError> {
     if let Some(rest) = raw.strip_prefix('@') {
       let Some((scope_name, pkg_name)) = rest.split_once('/') else {
         return Err(SyntaxError::new(SyntaxErrorKind::InvalidIdent, 0));
@@ -294,6 +397,41 @@ impl Protocol {
   }
 }
 
+/// Effective protocol classification after unwrapping `virtual:` wrappers.
+///
+/// Unlike returning `Option<Protocol>` and overloading [`Protocol::Virtual`],
+/// malformed or overly deep `virtual:` wrappers are represented explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProtocolHint {
+  /// Valid effective non-virtual protocol after unwrapping 0..=[`MAX_VIRTUAL_DEPTH`]
+  /// `virtual:<id>#` layers.
+  Protocol(Protocol),
+  /// A `virtual:` layer was malformed (missing `#`, empty id, or empty inner reference).
+  MalformedVirtual,
+  /// More than [`MAX_VIRTUAL_DEPTH`] nested `virtual:` layers were encountered.
+  VirtualDepthExceeded,
+}
+
+impl ProtocolHint {
+  /// Return the effective [`Protocol`] when valid, or `None` for malformed or
+  /// overly deep `virtual:` wrappers.
+  #[inline]
+  #[must_use]
+  pub const fn protocol(self) -> Option<Protocol> {
+    match self {
+      Self::Protocol(p) => Some(p),
+      Self::MalformedVirtual | Self::VirtualDepthExceeded => None,
+    }
+  }
+
+  /// Return `true` when a `virtual:` wrapper was malformed or exceeded [`MAX_VIRTUAL_DEPTH`].
+  #[inline]
+  #[must_use]
+  pub const fn is_virtual_error(self) -> bool {
+    matches!(self, Self::MalformedVirtual | Self::VirtualDepthExceeded)
+  }
+}
+
 /// The range of a descriptor (`npm:^1.2.3`, `workspace:.`, `*`, ...), split
 /// at its first `:` into protocol and selector.
 ///
@@ -381,22 +519,46 @@ impl<'a> Range<'a> {
     }
   }
 
-  /// If protocol is link, returns the path.
+  /// Compare two ranges for equality after normalizing an implicit `"npm:"`
+  /// prefix (e.g. `"^1.2.3"` equals `"npm:^1.2.3"`, while `"workspace:^"` does
+  /// not equal `"^"`).
+  #[inline]
+  #[must_use]
+  pub fn normalized_eq(&self, other: &Range<'_>) -> bool {
+    self.as_reference().normalized_eq(other.as_reference())
+  }
+
+  /// If protocol is link, returns the target path (with any `::` bindings stripped).
   #[must_use]
   pub fn as_link_path(&self) -> Option<&'a str> {
-    self.selector_if(Protocol::Link)
+    self
+      .as_reference()
+      .link()
+      .ok()
+      .flatten()
+      .map(|p| p.path().as_str())
   }
 
-  /// If protocol is file, returns the path.
+  /// If protocol is file, returns the target path (with any `::` bindings stripped).
   #[must_use]
   pub fn as_file_path(&self) -> Option<&'a str> {
-    self.selector_if(Protocol::File)
+    self
+      .as_reference()
+      .file()
+      .ok()
+      .flatten()
+      .map(|p| p.path().as_str())
   }
 
-  /// If protocol is portal, returns the path.
+  /// If protocol is portal, returns the target path (with any `::` bindings stripped).
   #[must_use]
   pub fn as_portal_path(&self) -> Option<&'a str> {
-    self.selector_if(Protocol::Portal)
+    self
+      .as_reference()
+      .portal()
+      .ok()
+      .flatten()
+      .map(|p| p.path().as_str())
   }
 
   /// If protocol is exec, returns the command string.
@@ -449,11 +611,36 @@ impl fmt::Display for Range<'_> {
   }
 }
 
-/// Strictly split `raw` into `(ident, reference)` at its package-level `@` separator.
-fn split_ident_and_ref_strict(raw: &str) -> Result<(Ident<'_>, &str, usize), SyntaxError> {
-  if raw.is_empty() {
+/// Strictly validate the ident prefix of `raw` and return the byte offset of
+/// its package-level `@` separator.
+#[inline]
+pub(crate) fn find_ident_ref_sep_strict(raw: &str) -> Result<usize, SyntaxError> {
+  let b = raw.as_bytes();
+  if b.is_empty() {
     return Err(SyntaxError::new(SyntaxErrorKind::EmptyInput, 0));
   }
+  if let Some(at) = scan_ascii_ident_end(b)
+    && b.get(at) == Some(&b'@')
+  {
+    return validate_ref_after_at(b, at);
+  }
+  find_ident_ref_sep_slow(raw)
+}
+
+#[inline]
+fn validate_ref_after_at(b: &[u8], at: usize) -> Result<usize, SyntaxError> {
+  let ref_start = at + 1;
+  if ref_start == b.len() {
+    return Err(SyntaxError::new(SyntaxErrorKind::EmptyReference, ref_start));
+  }
+  if b[ref_start] == b'@' {
+    return Err(SyntaxError::new(SyntaxErrorKind::ExtraSeparator, ref_start));
+  }
+  Ok(at)
+}
+
+#[cold]
+fn find_ident_ref_sep_slow(raw: &str) -> Result<usize, SyntaxError> {
   let b = raw.as_bytes();
   let at = if b[0] == b'@' {
     let Some(slash) = memchr::memchr(b'/', b) else {
@@ -470,30 +657,8 @@ fn split_ident_and_ref_strict(raw: &str) -> Result<(Ident<'_>, &str, usize), Syn
     memchr::memchr(b'@', b)
       .ok_or_else(|| SyntaxError::new(SyntaxErrorKind::MissingSeparator, raw.len()))?
   };
-  let ident = Ident::parse(&raw[..at])?;
-  let rest = &raw[at + 1..];
-  if rest.is_empty() {
-    return Err(SyntaxError::new(SyntaxErrorKind::EmptyReference, at + 1));
-  }
-  if rest.starts_with('@') {
-    return Err(SyntaxError::new(SyntaxErrorKind::ExtraSeparator, at + 1));
-  }
-  Ok((ident, rest, at))
-}
-
-/// Leniently locate the reference suffix of `raw` even when the ident is malformed,
-/// so `protocol_hint()` never silently drops a patch-shaped resolution.
-fn lenient_reference(raw: &str) -> Option<&str> {
-  let b = raw.as_bytes();
-  let at = if b.first() == Some(&b'@') {
-    memchr::memchr(b'/', b)
-      .and_then(|sl| memchr::memchr(b'@', &b[sl + 1..]).map(|i| sl + 1 + i))
-      .or_else(|| memchr::memchr(b'@', b.get(1..)?).map(|i| i + 1))
-  } else {
-    memchr::memchr(b'@', b)
-  }?;
-  let rest = raw[at + 1..].trim_start_matches('@');
-  (!rest.is_empty()).then_some(rest)
+  let _ = Ident::parse_slow(&raw[..at])?;
+  validate_ref_after_at(b, at)
 }
 
 /// A descriptor: an [`Ident`] plus a range, e.g. `@babel/core@npm:^7.0.0`
@@ -525,11 +690,12 @@ impl<'a> Descriptor<'a> {
   }
 
   /// Strictly parse a standalone descriptor string (`<ident>@<range>`).
+  #[inline]
   pub fn parse(raw: &'a str) -> Result<Self, SyntaxError> {
     if raw.len() > MAX_INPUT_LEN {
       return Err(SyntaxError::new(SyntaxErrorKind::InvalidIdent, 0));
     }
-    let (_, _, at) = split_ident_and_ref_strict(raw)?;
+    let at = find_ident_ref_sep_strict(raw)?;
     Ok(Self {
       text: raw,
       name_len: ByteLen::from_usize(at),
@@ -563,6 +729,14 @@ impl<'a> Descriptor<'a> {
   #[must_use]
   pub fn range_struct(&self) -> Range<'a> {
     Range::from_raw(self.range())
+  }
+
+  /// Return `true` if this descriptor's range matches `range` after normalizing
+  /// an implicit `"npm:"` prefix (e.g. `"^1.2.3"` matches `"npm:^1.2.3"`).
+  #[inline]
+  #[must_use]
+  pub fn matches_range(&self, range: &str) -> bool {
+    self.reference().matches_range(range)
   }
 
   /// The descriptor exactly as written, `name@range`, when name and range are
@@ -635,8 +809,8 @@ impl<'a> Locator<'a> {
   /// Strictly parse a locator string (`<ident>@<reference>`), validating the
   /// ident and rejecting missing or extra `@` separators and empty references.
   pub fn parse(raw: &'a str) -> Result<Self, SyntaxError> {
-    let (ident, reference, _) = split_ident_and_ref_strict(raw)?;
-    Ok(Self::new(ident, reference))
+    let at = find_ident_ref_sep_strict(raw)?;
+    Ok(Self::new(Ident::new(&raw[..at]), &raw[at + 1..]))
   }
 
   /// Returns the [`Ident`] of the locator (e.g. `@scope/package`).
@@ -756,21 +930,77 @@ impl<'s> ResolutionView<'s> {
     Locator::from_resolution(self.raw)
   }
 
-  /// Return the effective [`Protocol`] hint for this resolution, unwrapping
+  /// Extract the reference portion of this resolution (without re-validating
+  /// every byte of the package ident) and unwrap all leading `virtual:` layers
+  /// (up to [`MAX_VIRTUAL_DEPTH`]).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxErrorKind::EmptyInput`], [`SyntaxErrorKind::MissingSeparator`],
+  /// or [`SyntaxErrorKind::EmptyReference`] if no reference follows `@`, or
+  /// [`SyntaxErrorKind::InvalidVirtual`] / [`SyntaxErrorKind::VirtualDepthExceeded`]
+  /// if a `virtual:` wrapper is malformed or exceeds [`MAX_VIRTUAL_DEPTH`].
+  #[inline]
+  pub fn effective_reference(self) -> Result<Reference<'s>, SyntaxError> {
+    if self.raw.is_empty() {
+      return Err(SyntaxError::new(SyntaxErrorKind::EmptyInput, 0));
+    }
+    let b = self.raw.as_bytes();
+    let at = if b[0] == b'@' {
+      memchr::memchr(b'/', b)
+        .and_then(|sl| memchr::memchr(b'@', &b[sl + 1..]).map(|i| sl + 1 + i))
+        .or_else(|| memchr::memchr(b'@', &b[1..]).map(|i| i + 1))
+    } else {
+      memchr::memchr(b'@', b)
+    }
+    .ok_or_else(|| SyntaxError::new(SyntaxErrorKind::MissingSeparator, self.raw.len()))?;
+    let rest = self.raw[at + 1..].trim_start_matches('@');
+    if rest.is_empty() {
+      return Err(SyntaxError::new(SyntaxErrorKind::EmptyReference, at + 1));
+    }
+    Reference::new(rest).effective()
+  }
+
+  /// Return the validated [`WorkspacePath`] if this resolution's effective
+  /// reference (after unwrapping any `virtual:` layers) is a directory-path
+  /// `workspace:` reference.
+  ///
+  /// Returns `None` for non-workspace resolutions, semver `workspace:` ranges,
+  /// or malformed `virtual:` wrappers.
+  #[inline]
+  #[must_use]
+  pub fn workspace_path(self) -> Option<WorkspacePath<'s>> {
+    if self.cached == ResProto::Npm {
+      return None;
+    }
+    self.effective_reference().ok()?.workspace_path()
+  }
+
+  /// Return the effective [`ProtocolHint`] for this resolution, unwrapping
   /// `virtual:` layers even when the package ident is malformed.
+  ///
+  /// Malformed or overly deep `virtual:` wrappers are reported explicitly as
+  /// [`ProtocolHint::MalformedVirtual`] or [`ProtocolHint::VirtualDepthExceeded`]
+  /// rather than overloading [`Protocol::Virtual`].
   ///
   /// For compact derived `workspace:` and `npm:` resolutions this returns the
   /// cached protocol without rescanning the string.
   #[inline]
   #[must_use]
-  pub fn protocol_hint(self) -> Option<Protocol> {
+  pub fn protocol_hint(self) -> Option<ProtocolHint> {
     match self.cached {
-      ResProto::Workspace => Some(Protocol::Workspace),
-      ResProto::Npm => Some(Protocol::Npm),
-      ResProto::Unset => {
-        let reference = lenient_reference(self.raw)?;
-        Some(Reference::new(reference).effective_protocol_hint())
-      }
+      ResProto::Workspace => Some(ProtocolHint::Protocol(Protocol::Workspace)),
+      ResProto::Npm => Some(ProtocolHint::Protocol(Protocol::Npm)),
+      ResProto::Unset => match self.effective_reference() {
+        Ok(eff) => Some(ProtocolHint::Protocol(eff.protocol())),
+        Err(err) => match err.kind() {
+          SyntaxErrorKind::EmptyInput
+          | SyntaxErrorKind::MissingSeparator
+          | SyntaxErrorKind::EmptyReference => None,
+          SyntaxErrorKind::VirtualDepthExceeded => Some(ProtocolHint::VirtualDepthExceeded),
+          _ => Some(ProtocolHint::MalformedVirtual),
+        },
+      },
     }
   }
 }
@@ -933,7 +1163,10 @@ mod tests {
 
     // Never treat an embedded `@link:` inside a URL as a link protocol.
     let url_res = ResolutionView::new("pkg@https://example.com/@link:foo/bar.tgz");
-    assert_eq!(url_res.protocol_hint(), Some(Protocol::Other));
+    assert_eq!(
+      url_res.protocol_hint(),
+      Some(ProtocolHint::Protocol(Protocol::Other))
+    );
     assert_eq!(
       url_res.locator().unwrap().reference().protocol(),
       Protocol::Other
@@ -944,18 +1177,27 @@ mod tests {
   fn resolution_view_preserves_patch_hint_for_malformed_ident() {
     let bad = ResolutionView::new("bad ident@patch:foo@npm%3A1.0.0#./fix.patch");
     assert!(bad.locator().is_err());
-    assert_eq!(bad.protocol_hint(), Some(Protocol::Patch));
+    assert_eq!(
+      bad.protocol_hint(),
+      Some(ProtocolHint::Protocol(Protocol::Patch))
+    );
 
     let bad_virt = ResolutionView::new("@broken@virtual:abc#patch:foo@npm%3A1.0.0#./fix.patch");
     assert!(bad_virt.locator().is_err());
-    assert_eq!(bad_virt.protocol_hint(), Some(Protocol::Patch));
+    assert_eq!(
+      bad_virt.protocol_hint(),
+      Some(ProtocolHint::Protocol(Protocol::Patch))
+    );
 
     let extra_at = ResolutionView::new("pkg@@patch:foo@npm%3A1.0.0#./fix.patch");
     assert_eq!(
       extra_at.locator().unwrap_err().kind(),
       SyntaxErrorKind::ExtraSeparator
     );
-    assert_eq!(extra_at.protocol_hint(), Some(Protocol::Patch));
+    assert_eq!(
+      extra_at.protocol_hint(),
+      Some(ProtocolHint::Protocol(Protocol::Patch))
+    );
 
     let no_at = ResolutionView::new("plain-without-at");
     assert!(no_at.locator().is_err());
@@ -983,23 +1225,38 @@ mod tests {
     let params: Vec<_> = patch.params().map(Result::unwrap).collect();
     assert_eq!(params.len(), 5);
     assert_eq!(
-      (params[0].key.as_ref(), params[0].value.as_deref()),
+      (
+        params[0].key().as_str(),
+        params[0].value().map(BindingValue::as_str)
+      ),
       ("version", Some("3.0.1"))
     );
     assert_eq!(
-      (params[1].key.as_ref(), params[1].value.as_deref()),
+      (
+        params[1].key().as_str(),
+        params[1].value().map(BindingValue::as_str)
+      ),
       ("hash", Some("abc+123"))
     );
     assert_eq!(
-      (params[2].key.as_ref(), params[2].value.as_deref()),
+      (
+        params[2].key().as_str(),
+        params[2].value().map(BindingValue::as_str)
+      ),
       ("flag", None)
     );
     assert_eq!(
-      (params[3].key.as_ref(), params[3].value.as_deref()),
+      (
+        params[3].key().as_str(),
+        params[3].value().map(BindingValue::as_str)
+      ),
       ("k", Some("a b"))
     );
     assert_eq!(
-      (params[4].key.as_ref(), params[4].value.as_deref()),
+      (
+        params[4].key().as_str(),
+        params[4].value().map(BindingValue::as_str)
+      ),
       ("k", Some("c"))
     );
 

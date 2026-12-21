@@ -79,10 +79,11 @@ pub use graph::{
 };
 #[doc(inline)]
 pub use ident::{
-  Descriptor, Ident, Locator, NpmAlias, OwnedPatchLayer, Patch, PatchBase, PatchBaseBytes,
-  PatchChain, PatchDescriptor, PatchParam, PatchSpec, PatchSpecs, Protocol, Range, Reference,
-  ResolutionView, SyntaxError, SyntaxErrorKind, Virtual, WorkspaceSelector, package_name_from_key,
-  percent_decode, percent_decode_query,
+  BindingKey, BindingParam, BindingValue, Bindings, DecodedLocator, Descriptor, Ident, Locator,
+  NpmAlias, OwnedPatchLayer, Patch, PatchBase, PatchBaseBytes, PatchChain, PatchDescriptor,
+  PatchParam, PatchSpec, PatchSpecKind, PatchSpecs, PathReference, Protocol, ProtocolHint, Range,
+  Reference, ReferencePath, ResolutionView, SyntaxError, SyntaxErrorKind, Virtual,
+  WorkspaceSelector, package_name_from_key, percent_decode, percent_decode_query,
 };
 #[doc(inline)]
 pub use index::{Duplicate, DuplicatePolicy, Index, IndexOptions, OwnedIndex};

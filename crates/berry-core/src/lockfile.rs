@@ -690,6 +690,10 @@ impl fmt::Debug for Entries<'_> {
   }
 }
 
+/// Minimum chunk size for [`Lockfile::par_entries`] so large lockfiles avoid
+/// fine-grained per-entry splitting overhead in Rayon.
+const PAR_ENTRIES_MIN_CHUNK: usize = 128;
+
 /// Ordered parallel iterator over the entries of a [`Lockfile`].
 ///
 /// Splits work directly at segment/row boundaries using a custom Rayon
@@ -751,6 +755,11 @@ struct ParEntriesProducer<'l> {
 impl<'l> Producer for ParEntriesProducer<'l> {
   type Item = EntryView<'l>;
   type IntoIter = Entries<'l>;
+
+  #[inline]
+  fn min_len(&self) -> usize {
+    PAR_ENTRIES_MIN_CHUNK
+  }
 
   fn into_iter(self) -> Self::IntoIter {
     if self.len == 0 || self.segs.is_empty() {
