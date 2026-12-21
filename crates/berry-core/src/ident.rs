@@ -6,17 +6,22 @@
 //! percent-decoded patch components allocate when `%` escapes are present.
 
 mod bindings;
+mod decoded_locator;
 mod patch;
 mod patch_base;
+mod path_reference;
 mod percent;
 mod reference;
+mod simd;
 
-pub use bindings::{BindingParam, Bindings, DecodedLocator, PathReference};
+pub use bindings::{BindingKey, BindingParam, BindingValue, Bindings};
+pub use decoded_locator::DecodedLocator;
 pub use patch::{
   MAX_PATCH_DEPTH, OwnedPatchLayer, Patch, PatchChain, PatchDescriptor, PatchParam, PatchSpec,
   PatchSpecKind, PatchSpecs, package_name_from_key,
 };
 pub use patch_base::{PatchBase, PatchBaseBytes};
+pub use path_reference::{PathReference, ReferencePath};
 pub use percent::{percent_decode, percent_decode_query};
 pub use reference::{MAX_VIRTUAL_DEPTH, NpmAlias, Reference, Virtual, WorkspaceSelector};
 
@@ -138,34 +143,7 @@ pub fn split_name(full: &str) -> (Option<&str>, &str) {
   (None, full)
 }
 
-/// Byte class for single-pass package ident scanning.
-const CLASS_VALID: u8 = 0;
-const CLASS_AT: u8 = 1;
-const CLASS_SLASH: u8 = 2;
-const CLASS_INVALID: u8 = 3;
-const CLASS_NON_ASCII: u8 = 4;
-
-const IDENT_BYTE_CLASS: [u8; 256] = {
-  let mut table = [CLASS_VALID; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    table[i] = if i <= 0x20 || i == 0x7F {
-      CLASS_INVALID
-    } else if i >= 0x80 {
-      CLASS_NON_ASCII
-    } else if i == b'@' as usize {
-      CLASS_AT
-    } else if i == b'/' as usize {
-      CLASS_SLASH
-    } else if i == b':' as usize || i == b'#' as usize || i == b'\\' as usize {
-      CLASS_INVALID
-    } else {
-      CLASS_VALID
-    };
-    i += 1;
-  }
-  table
-};
+use simd::{CLASS_NON_ASCII, CLASS_VALID, IDENT_BYTE_CLASS};
 
 /// Fast check that a non-empty segment is neither `"."` nor `".."`.
 #[inline]
@@ -218,42 +196,64 @@ impl<'a> Ident<'a> {
   }
 
   /// Strictly parse and validate a package ident (`@scope/name` or `name`).
+  ///
+  /// Uses a tight scalar LUT loop for short idents (`< 16` bytes) and 16-byte
+  /// SSE2/NEON SIMD (with single-mask reuse for scoped idents) for longer idents.
   #[inline]
   pub fn parse(raw: &'a str) -> Result<Self, SyntaxError> {
     let b = raw.as_bytes();
-    if b.is_empty() {
+    let len = b.len();
+    if len == 0 {
       return Err(SyntaxError::new(SyntaxErrorKind::EmptyIdent, 0));
     }
-    let len = b.len();
     if b[0] == b'@' {
-      let mut i = 1;
-      while i < len && IDENT_BYTE_CLASS[b[i] as usize] == CLASS_VALID {
-        i += 1;
-      }
-      if i < len && b[i] == b'/' {
-        let slash = i;
-        let scope_bytes = &b[1..slash];
-        if !scope_bytes.is_empty() && !is_dot_segment(scope_bytes) {
-          i = slash + 1;
-          while i < len && IDENT_BYTE_CLASS[b[i] as usize] == CLASS_VALID {
-            i += 1;
-          }
-          if i == len {
-            let name_bytes = &b[slash + 1..len];
-            if !name_bytes.is_empty() && !is_dot_segment(name_bytes) {
+      if let Some(chunk) = b.get(1..).and_then(<[u8]>::first_chunk::<16>) {
+        let mask0 = simd::non_valid_mask_16(chunk);
+        if mask0 != 0 {
+          let tz1 = mask0.trailing_zeros() as usize;
+          let slash = 1 + tz1;
+          if b[slash] == b'/' && tz1 > 0 && !is_dot_segment(&b[1..slash]) {
+            let rem_mask = mask0 & !(1u32 << tz1);
+            if rem_mask == 0
+              && simd::scan_valid_from(b, 17) == len
+              && len > slash + 1
+              && !is_dot_segment(&b[slash + 1..len])
+            {
               return Ok(Self { full: raw });
+            }
+          }
+        } else {
+          let slash = simd::scan_valid_from(b, 17);
+          if slash < len
+            && b[slash] == b'/'
+            && simd::scan_valid_from(b, slash + 1) == len
+            && len > slash + 1
+            && !is_dot_segment(&b[slash + 1..len])
+          {
+            return Ok(Self { full: raw });
+          }
+        }
+      } else {
+        let slash = simd::scan_valid_scalar(b, 1);
+        if slash < len && b[slash] == b'/' {
+          let scope_bytes = &b[1..slash];
+          if !scope_bytes.is_empty() && !is_dot_segment(scope_bytes) {
+            let end = simd::scan_valid_scalar(b, slash + 1);
+            if end == len {
+              let name_bytes = &b[slash + 1..len];
+              if !name_bytes.is_empty() && !is_dot_segment(name_bytes) {
+                return Ok(Self { full: raw });
+              }
             }
           }
         }
       }
-    } else {
-      let mut i = 0;
-      while i < len && IDENT_BYTE_CLASS[b[i] as usize] == CLASS_VALID {
-        i += 1;
-      }
-      if i == len && !is_dot_segment(b) {
+    } else if len >= 16 {
+      if simd::scan_valid_from(b, 0) == len {
         return Ok(Self { full: raw });
       }
+    } else if simd::scan_valid_scalar(b, 0) == len && !is_dot_segment(b) {
+      return Ok(Self { full: raw });
     }
     Self::parse_slow(raw)
   }
@@ -515,7 +515,7 @@ impl<'a> Range<'a> {
       .link()
       .ok()
       .flatten()
-      .map(PathReference::path)
+      .map(|p| p.path().as_str())
   }
 
   /// If protocol is file, returns the target path (with any `::` bindings stripped).
@@ -526,7 +526,7 @@ impl<'a> Range<'a> {
       .file()
       .ok()
       .flatten()
-      .map(PathReference::path)
+      .map(|p| p.path().as_str())
   }
 
   /// If protocol is portal, returns the target path (with any `::` bindings stripped).
@@ -537,7 +537,7 @@ impl<'a> Range<'a> {
       .portal()
       .ok()
       .flatten()
-      .map(PathReference::path)
+      .map(|p| p.path().as_str())
   }
 
   /// If protocol is exec, returns the command string.
@@ -591,7 +591,8 @@ impl fmt::Display for Range<'_> {
 }
 
 /// Strictly split `raw` into `(ident, reference, at)` at its package-level `@`
-/// separator in a single pass over the ident bytes.
+/// separator in a single pass using 16-byte SSE2/NEON SIMD with mask reuse for
+/// scoped idents.
 #[inline]
 pub(crate) fn split_ident_and_ref_strict(
   raw: &str,
@@ -602,54 +603,75 @@ pub(crate) fn split_ident_and_ref_strict(
     return Err(SyntaxError::new(SyntaxErrorKind::EmptyInput, 0));
   }
   if b[0] == b'@' {
-    let mut i = 1;
-    while i < len && IDENT_BYTE_CLASS[b[i] as usize] == CLASS_VALID {
-      i += 1;
-    }
-    if i < len && b[i] == b'/' {
-      let slash = i;
-      let scope_bytes = &b[1..slash];
-      if !scope_bytes.is_empty() && !is_dot_segment(scope_bytes) {
-        i = slash + 1;
-        while i < len && IDENT_BYTE_CLASS[b[i] as usize] == CLASS_VALID {
-          i += 1;
+    if let Some(chunk) = b.get(1..).and_then(<[u8]>::first_chunk::<16>) {
+      let mask0 = simd::non_valid_mask_16(chunk);
+      if mask0 != 0 {
+        let tz1 = mask0.trailing_zeros() as usize;
+        let slash = 1 + tz1;
+        if b[slash] == b'/' && tz1 > 0 && !is_dot_segment(&b[1..slash]) {
+          let rem_mask = mask0 & !(1u32 << tz1);
+          let at = if rem_mask != 0 {
+            1 + rem_mask.trailing_zeros() as usize
+          } else {
+            simd::scan_valid_from(b, 17)
+          };
+          if at < len && b[at] == b'@' {
+            let name_bytes = &b[slash + 1..at];
+            if !name_bytes.is_empty() && !is_dot_segment(name_bytes) {
+              return finish_split_ref(raw, b, at);
+            }
+          }
         }
-        if i < len && b[i] == b'@' {
-          let at = i;
-          let name_bytes = &b[slash + 1..at];
-          if !name_bytes.is_empty() && !is_dot_segment(name_bytes) {
-            let ref_start = at + 1;
-            if ref_start == len {
-              return Err(SyntaxError::new(SyntaxErrorKind::EmptyReference, ref_start));
+      } else {
+        let slash = simd::scan_valid_from(b, 17);
+        if slash < len && b[slash] == b'/' {
+          let at = simd::scan_valid_from(b, slash + 1);
+          if at < len && b[at] == b'@' {
+            let name_bytes = &b[slash + 1..at];
+            if !name_bytes.is_empty() && !is_dot_segment(name_bytes) {
+              return finish_split_ref(raw, b, at);
             }
-            if b[ref_start] == b'@' {
-              return Err(SyntaxError::new(SyntaxErrorKind::ExtraSeparator, ref_start));
+          }
+        }
+      }
+    } else {
+      let slash = simd::scan_valid_scalar(b, 1);
+      if slash < len && b[slash] == b'/' {
+        let scope_bytes = &b[1..slash];
+        if !scope_bytes.is_empty() && !is_dot_segment(scope_bytes) {
+          let at = simd::scan_valid_scalar(b, slash + 1);
+          if at < len && b[at] == b'@' {
+            let name_bytes = &b[slash + 1..at];
+            if !name_bytes.is_empty() && !is_dot_segment(name_bytes) {
+              return finish_split_ref(raw, b, at);
             }
-            return Ok((Ident::new(&raw[..at]), &raw[ref_start..], at));
           }
         }
       }
     }
   } else {
-    let mut i = 0;
-    while i < len && IDENT_BYTE_CLASS[b[i] as usize] == CLASS_VALID {
-      i += 1;
-    }
-    if i < len && b[i] == b'@' {
-      let at = i;
-      if at > 0 && !is_dot_segment(&b[..at]) {
-        let ref_start = at + 1;
-        if ref_start == len {
-          return Err(SyntaxError::new(SyntaxErrorKind::EmptyReference, ref_start));
-        }
-        if b[ref_start] == b'@' {
-          return Err(SyntaxError::new(SyntaxErrorKind::ExtraSeparator, ref_start));
-        }
-        return Ok((Ident::new(&raw[..at]), &raw[ref_start..], at));
-      }
+    let at = simd::scan_valid_from(b, 0);
+    if at < len && b[at] == b'@' && at > 0 && !is_dot_segment(&b[..at]) {
+      return finish_split_ref(raw, b, at);
     }
   }
   split_ident_and_ref_slow(raw)
+}
+
+#[inline]
+fn finish_split_ref<'a>(
+  raw: &'a str,
+  b: &[u8],
+  at: usize,
+) -> Result<(Ident<'a>, &'a str, usize), SyntaxError> {
+  let ref_start = at + 1;
+  if ref_start == b.len() {
+    return Err(SyntaxError::new(SyntaxErrorKind::EmptyReference, ref_start));
+  }
+  if b[ref_start] == b'@' {
+    return Err(SyntaxError::new(SyntaxErrorKind::ExtraSeparator, ref_start));
+  }
+  Ok((Ident::new(&raw[..at]), &raw[ref_start..], at))
 }
 
 #[cold]
@@ -1259,23 +1281,38 @@ mod tests {
     let params: Vec<_> = patch.params().map(Result::unwrap).collect();
     assert_eq!(params.len(), 5);
     assert_eq!(
-      (params[0].key.as_ref(), params[0].value.as_deref()),
+      (
+        params[0].key().as_str(),
+        params[0].value().map(BindingValue::as_str)
+      ),
       ("version", Some("3.0.1"))
     );
     assert_eq!(
-      (params[1].key.as_ref(), params[1].value.as_deref()),
+      (
+        params[1].key().as_str(),
+        params[1].value().map(BindingValue::as_str)
+      ),
       ("hash", Some("abc+123"))
     );
     assert_eq!(
-      (params[2].key.as_ref(), params[2].value.as_deref()),
+      (
+        params[2].key().as_str(),
+        params[2].value().map(BindingValue::as_str)
+      ),
       ("flag", None)
     );
     assert_eq!(
-      (params[3].key.as_ref(), params[3].value.as_deref()),
+      (
+        params[3].key().as_str(),
+        params[3].value().map(BindingValue::as_str)
+      ),
       ("k", Some("a b"))
     );
     assert_eq!(
-      (params[4].key.as_ref(), params[4].value.as_deref()),
+      (
+        params[4].key().as_str(),
+        params[4].value().map(BindingValue::as_str)
+      ),
       ("k", Some("c"))
     );
 

@@ -442,14 +442,23 @@ fn berry_owned_grammar_references_aliases_and_lazy_patches() {
 
   let params: Vec<_> = patch.params().collect::<Result<Vec<_>, _>>().unwrap();
   assert_eq!(params.len(), 4);
-  assert_eq!(params[0].key.as_ref(), "version");
-  assert_eq!(params[0].value.as_deref(), Some("1 2"));
-  assert_eq!(params[1].key.as_ref(), "hash");
-  assert_eq!(params[1].value.as_deref(), Some("abc"));
-  assert_eq!(params[2].key.as_ref(), "flag");
-  assert_eq!(params[2].value, None);
-  assert_eq!(params[3].key.as_ref(), "hash");
-  assert_eq!(params[3].value.as_deref(), Some("def"));
+  assert_eq!(params[0].key(), "version");
+  assert_eq!(
+    params[0].value().map(berry::BindingValue::as_str),
+    Some("1 2")
+  );
+  assert_eq!(params[1].key(), "hash");
+  assert_eq!(
+    params[1].value().map(berry::BindingValue::as_str),
+    Some("abc")
+  );
+  assert_eq!(params[2].key(), "flag");
+  assert_eq!(params[2].value(), None);
+  assert_eq!(params[3].key(), "hash");
+  assert_eq!(
+    params[3].value().map(berry::BindingValue::as_str),
+    Some("def")
+  );
 
   // Nested patch + virtual unwrapping inside-out.
   let nested_loc =
@@ -906,10 +915,14 @@ fn typed_link_portal_and_reference_bindings() {
   );
   let params: Vec<_> = portal.params().collect::<Result<Vec<_>, _>>().unwrap();
   assert_eq!(params.len(), 3);
-  assert_eq!(params[1].key.as_ref(), "extra");
-  assert_eq!(params[1].value.as_deref(), Some("1 2"));
-  assert_eq!(params[2].key.as_ref(), "flag");
-  assert_eq!(params[2].value, None);
+  assert_eq!(params[1].key(), "extra");
+  assert_eq!(
+    params[1].value().map(berry::BindingValue::as_str),
+    Some("1 2")
+  );
+  assert_eq!(params[2].key(), "flag");
+  assert_eq!(params[2].value(), None);
+  assert_eq!(params[2].raw(), "flag");
 
   // Plain link without bindings.
   let plain = Reference::new("link:./plain").link().unwrap().unwrap();
@@ -1301,5 +1314,121 @@ fn par_entries_matches_entries_below_and_above_threshold() {
     let seq: Vec<_> = lf.entries().map(|e| (e.id(), e.version())).collect();
     let par: Vec<_> = lf.par_entries().map(|e| (e.id(), e.version())).collect();
     assert_eq!(par, seq, "mismatch for count={count}");
+  }
+}
+
+#[test]
+fn binding_key_value_and_reference_path_newtypes() {
+  use berry::{BindingKey, BindingValue, Reference, ReferencePath};
+
+  let r = Reference::new("portal:./packages/app::locator=root%40workspace%3A.&k=a+b&flag");
+  let portal = r.portal().unwrap().unwrap();
+  let path: ReferencePath<'_> = portal.path();
+  assert_eq!(path.as_str(), "./packages/app");
+  assert_eq!(path, "./packages/app");
+  assert_eq!(path.to_string(), "./packages/app");
+  assert_eq!(AsRef::<str>::as_ref(&path), "./packages/app");
+
+  let params: Vec<_> = portal.params().collect::<Result<Vec<_>, _>>().unwrap();
+  assert_eq!(params.len(), 3);
+  let k0: &BindingKey<'_> = params[0].key();
+  let v0: &BindingValue<'_> = params[0].value().unwrap();
+  assert_eq!(k0, "locator");
+  assert_eq!(k0.as_str(), "locator");
+  assert_eq!(k0.to_string(), "locator");
+  assert_eq!(v0, "root@workspace:.");
+  assert_eq!(v0.as_str(), "root@workspace:.");
+  assert_eq!(v0.to_string(), "root@workspace:.");
+  assert_eq!(params[0].raw(), "locator=root%40workspace%3A.");
+
+  assert_eq!(params[1].key(), "k");
+  assert_eq!(params[1].value().map(BindingValue::as_str), Some("a b"));
+  assert_eq!(params[2].key(), "flag");
+  assert_eq!(params[2].value(), None);
+
+  // ReferencePath rejects empty, NUL, and `::` with InvalidBinding.
+  assert!(Reference::new("npm:1.0.0").portal().unwrap().is_none());
+  assert_eq!(
+    Reference::new("portal:").portal().unwrap_err().kind(),
+    berry::SyntaxErrorKind::InvalidBinding
+  );
+  assert_eq!(
+    Reference::new("portal:a\0b").portal().unwrap_err().kind(),
+    berry::SyntaxErrorKind::InvalidBinding
+  );
+  assert_eq!(
+    Reference::new("link:a\0b").link().unwrap_err().kind(),
+    berry::SyntaxErrorKind::InvalidBinding
+  );
+  assert_eq!(
+    Reference::new("file:a\0b").file().unwrap_err().kind(),
+    berry::SyntaxErrorKind::InvalidBinding
+  );
+  assert_eq!(
+    Reference::new("portal:::locator=root%40workspace%3A.")
+      .portal()
+      .unwrap_err()
+      .kind(),
+    berry::SyntaxErrorKind::InvalidBinding
+  );
+  let err = ReferencePath::new("x::y\0").unwrap_err();
+  assert_eq!(err.kind(), berry::SyntaxErrorKind::InvalidBinding);
+  assert_eq!(err.offset(), 1);
+}
+
+#[test]
+fn ident_and_locator_parse_simd_boundary_lengths_and_invalid_bytes() {
+  use berry::{Ident, Locator};
+
+  // Exhaustive lengths 0..=64 for unscoped and scoped idents and locators,
+  // covering SIMD 16-byte boundaries at 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64.
+  for name_len in 1..=64 {
+    let name = "a".repeat(name_len);
+    let ident = Ident::parse(&name).expect("valid unscoped ident");
+    assert_eq!(ident.as_str(), name);
+    assert_eq!(ident.scope(), None);
+    assert_eq!(ident.name(), name);
+
+    let loc_raw = format!("{name}@npm:1.0.0");
+    let loc = Locator::parse(&loc_raw).expect("valid unscoped locator");
+    assert_eq!(loc.ident().as_str(), name);
+    assert_eq!(loc.reference_str(), "npm:1.0.0");
+  }
+
+  for scope_len in [1usize, 2, 7, 14, 15, 16, 17, 31, 32, 33] {
+    for name_len in [1usize, 2, 7, 14, 15, 16, 17, 31, 32, 33] {
+      let scope = "s".repeat(scope_len);
+      let name = "n".repeat(name_len);
+      let raw_ident = format!("@{scope}/{name}");
+      let expected_scope = format!("@{scope}");
+      let ident = Ident::parse(&raw_ident).expect("valid scoped ident");
+      assert_eq!(ident.as_str(), raw_ident);
+      assert_eq!(ident.scope(), Some(expected_scope.as_str()));
+      assert_eq!(ident.name(), name.as_str());
+
+      let raw_loc = format!("{raw_ident}@npm:1.2.3");
+      let loc = Locator::parse(&raw_loc).expect("valid scoped locator");
+      assert_eq!(loc.ident().as_str(), raw_ident);
+      assert_eq!(loc.reference_str(), "npm:1.2.3");
+    }
+  }
+
+  // Invalid byte placed at every offset around SIMD chunk boundaries.
+  for total_len in [15usize, 16, 17, 31, 32, 33, 48, 64] {
+    for bad_pos in 0..total_len {
+      for bad_char in [' ', ':', '#', '\\', '\x7f', '\0'] {
+        let mut s = "a".repeat(total_len);
+        s.replace_range(bad_pos..=bad_pos, &bad_char.to_string());
+        assert!(
+          Ident::parse(&s).is_err(),
+          "Ident::parse should reject {bad_char:?} at {bad_pos}/{total_len}"
+        );
+        let loc_s = format!("{s}@npm:1.0.0");
+        assert!(
+          Locator::parse(&loc_s).is_err(),
+          "Locator::parse should reject {bad_char:?} at {bad_pos}/{total_len}"
+        );
+      }
+    }
   }
 }

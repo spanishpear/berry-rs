@@ -73,6 +73,41 @@ fn benchmark_ident_parsing(c: &mut Criterion) {
   group.finish();
 }
 
+fn benchmark_ident_shape_cases(c: &mut Criterion) {
+  let cases: &[(&str, &str, &str)] = &[
+    ("short_unscoped", "lodash", "lodash@npm:4.17.21"),
+    (
+      "medium_scoped",
+      "@babel/helper-module-imports",
+      "@babel/helper-module-imports@npm:7.24.7",
+    ),
+    (
+      "afm_scoped",
+      "@atlassian/jira-frontend-issue-view-panel",
+      "@atlassian/jira-frontend-issue-view-panel@npm:14.2.0",
+    ),
+  ];
+
+  let mut group = c.benchmark_group("ident_shapes");
+  group
+    .sample_size(60)
+    .warm_up_time(Duration::from_millis(400))
+    .measurement_time(Duration::from_secs(2));
+  group.throughput(Throughput::Elements(1));
+
+  for &(label, ident_raw, loc_raw) in cases {
+    group.bench_function(format!("ident_parse/{label}"), |b| {
+      b.iter(|| berry::Ident::parse(black_box(ident_raw)).map_or(0, |i| i.as_str().len()));
+    });
+
+    group.bench_function(format!("locator_parse/{label}"), |b| {
+      b.iter(|| berry::Locator::parse(black_box(loc_raw)).map_or(0, |l| l.ident().as_str().len()));
+    });
+  }
+
+  group.finish();
+}
+
 #[inline]
 fn entry_work(entry: &berry::EntryView<'_>) -> usize {
   let mut acc = entry.version().map_or(0, str::len);
@@ -119,6 +154,7 @@ fn benchmark_par_entries_threshold(c: &mut Criterion) {
 criterion_group!(
   benches,
   benchmark_ident_parsing,
+  benchmark_ident_shape_cases,
   benchmark_par_entries_threshold,
 );
 criterion_main!(benches);

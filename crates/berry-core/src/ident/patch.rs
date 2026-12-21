@@ -10,7 +10,8 @@
 //! `raw_hash()`, `raw_params()`, `params()`, `base()`, or `specs()` (when the
 //! selector has no `%` escapes) performs zero heap allocations.
 
-use crate::ident::bindings::{BindingParam, Bindings, DecodedLocator};
+use crate::ident::bindings::{BindingParam, Bindings};
+use crate::ident::decoded_locator::DecodedLocator;
 use crate::ident::percent::{percent_decode_with_offset, validate_percent_encoding};
 use crate::ident::{Ident, Locator, PatchBase, SyntaxError, SyntaxErrorKind};
 use std::borrow::Cow;

@@ -222,7 +222,8 @@ impl<'s> Reference<'s> {
   ///
   /// # Errors
   ///
-  /// Returns [`SyntaxErrorKind::InvalidBinding`] if the target path before `::` is empty.
+  /// Returns [`SyntaxErrorKind::InvalidBinding`] if the target path before `::` is empty
+  /// or contains a NUL byte.
   #[inline]
   pub fn link(self) -> Result<Option<PathReference<'s>>, SyntaxError> {
     let Some(sel) = self.raw.strip_prefix("link:") else {
@@ -237,7 +238,8 @@ impl<'s> Reference<'s> {
   ///
   /// # Errors
   ///
-  /// Returns [`SyntaxErrorKind::InvalidBinding`] if the target path before `::` is empty.
+  /// Returns [`SyntaxErrorKind::InvalidBinding`] if the target path before `::` is empty
+  /// or contains a NUL byte.
   #[inline]
   pub fn portal(self) -> Result<Option<PathReference<'s>>, SyntaxError> {
     let Some(sel) = self.raw.strip_prefix("portal:") else {
@@ -252,7 +254,8 @@ impl<'s> Reference<'s> {
   ///
   /// # Errors
   ///
-  /// Returns [`SyntaxErrorKind::InvalidBinding`] if the target path before `::` is empty.
+  /// Returns [`SyntaxErrorKind::InvalidBinding`] if the target path before `::` is empty
+  /// or contains a NUL byte.
   #[inline]
   pub fn file(self) -> Result<Option<PathReference<'s>>, SyntaxError> {
     let Some(sel) = self.raw.strip_prefix("file:") else {

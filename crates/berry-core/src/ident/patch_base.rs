@@ -6,7 +6,7 @@
 //! UTF-8, rejects NUL bytes (`\0` / `%00`), and strips trailing archive
 //! bindings without allocating.
 
-use crate::ident::bindings::DecodedLocator;
+use crate::ident::decoded_locator::DecodedLocator;
 use crate::ident::patch::MAX_PATCH_DEPTH;
 use crate::ident::percent::{decode_hex_pair, percent_decode_with_offset};
 use crate::ident::{Locator, SyntaxError, SyntaxErrorKind};
