@@ -2,7 +2,7 @@
 
 use crate::graph::WorkspacePath;
 use crate::ident::{
-  Ident, Locator, Reference, SyntaxError, WorkspaceSelector, split_ident_and_ref_strict,
+  Ident, Locator, Reference, SyntaxError, WorkspaceSelector, find_ident_ref_sep_strict,
 };
 use std::borrow::Cow;
 use std::fmt;
@@ -27,7 +27,7 @@ impl<'s> DecodedLocator<'s> {
   /// Returns [`SyntaxError`] if `raw` is not a valid `<ident>@<reference>` locator.
   #[inline]
   pub fn parse(raw: Cow<'s, str>) -> Result<Self, SyntaxError> {
-    let (_, _, at) = split_ident_and_ref_strict(raw.as_ref())?;
+    let at = find_ident_ref_sep_strict(raw.as_ref())?;
     Ok(Self { raw, at })
   }
 

@@ -27,6 +27,7 @@ pub use reference::{MAX_VIRTUAL_DEPTH, NpmAlias, Reference, Virtual, WorkspaceSe
 
 use crate::graph::WorkspacePath;
 use crate::record::{ByteLen, MAX_INPUT_LEN, ResProto};
+use simd::{CLASS_NON_ASCII, CLASS_VALID, IDENT_BYTE_CLASS};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -143,13 +144,54 @@ pub fn split_name(full: &str) -> (Option<&str>, &str) {
   (None, full)
 }
 
-use simd::{CLASS_NON_ASCII, CLASS_VALID, IDENT_BYTE_CLASS};
-
-/// Fast check that a non-empty segment is neither `"."` nor `".."`.
+/// Returns `true` if `bytes` is empty, `"."`, or `".."`.
 #[inline]
-const fn is_dot_segment(bytes: &[u8]) -> bool {
-  (bytes.len() == 1 && bytes[0] == b'.')
-    || (bytes.len() == 2 && bytes[0] == b'.' && bytes[1] == b'.')
+const fn is_empty_or_dot(bytes: &[u8]) -> bool {
+  matches!(bytes, [] | [b'.'] | [b'.', b'.'])
+}
+
+/// Scan a valid ASCII package ident (`@scope/name` or `name`) at the start of
+/// `b` and return its end byte offset, or `None` to fall back to the cold path.
+#[inline]
+fn scan_ascii_ident_end(b: &[u8]) -> Option<usize> {
+  let len = b.len();
+  if b[0] == b'@' {
+    if len >= 17 {
+      let mut i = 1;
+      while let Some(chunk) = b.get(i..).and_then(<[u8]>::first_chunk::<16>) {
+        let mask = simd::non_valid_mask_16(chunk);
+        if mask != 0 {
+          let slash = i + mask.trailing_zeros() as usize;
+          if b[slash] != b'/' || is_empty_or_dot(&b[1..slash]) {
+            return None;
+          }
+          let rem_mask = mask & (mask - 1);
+          let end = if rem_mask != 0 {
+            i + rem_mask.trailing_zeros() as usize
+          } else {
+            simd::scan_valid_from(b, i + 16)
+          };
+          return (!is_empty_or_dot(&b[slash + 1..end])).then_some(end);
+        }
+        i += 16;
+      }
+      let slash = simd::scan_valid_from(b, i);
+      if slash >= len || b[slash] != b'/' {
+        return None;
+      }
+      let end = simd::scan_valid_from(b, slash + 1);
+      return (!is_empty_or_dot(&b[slash + 1..end])).then_some(end);
+    }
+    let slash = simd::scan_valid_scalar(b, 1);
+    if slash >= len || b[slash] != b'/' || is_empty_or_dot(&b[1..slash]) {
+      return None;
+    }
+    let end = simd::scan_valid_scalar(b, slash + 1);
+    (!is_empty_or_dot(&b[slash + 1..end])).then_some(end)
+  } else {
+    let end = simd::scan_valid_from(b, 0);
+    (!is_empty_or_dot(&b[..end])).then_some(end)
+  }
 }
 
 /// Validate a single package ident segment (scope body or package name).
@@ -160,7 +202,7 @@ const fn is_dot_segment(bytes: &[u8]) -> bool {
 #[inline]
 fn is_valid_ident_segment(seg: &str) -> bool {
   let bytes = seg.as_bytes();
-  if bytes.is_empty() || is_dot_segment(bytes) {
+  if is_empty_or_dot(bytes) {
     return false;
   }
   let mut has_non_ascii = false;
@@ -196,63 +238,13 @@ impl<'a> Ident<'a> {
   }
 
   /// Strictly parse and validate a package ident (`@scope/name` or `name`).
-  ///
-  /// Uses a tight scalar LUT loop for short idents (`< 16` bytes) and 16-byte
-  /// SSE2/NEON SIMD (with single-mask reuse for scoped idents) for longer idents.
   #[inline]
   pub fn parse(raw: &'a str) -> Result<Self, SyntaxError> {
     let b = raw.as_bytes();
-    let len = b.len();
-    if len == 0 {
+    if b.is_empty() {
       return Err(SyntaxError::new(SyntaxErrorKind::EmptyIdent, 0));
     }
-    if b[0] == b'@' {
-      if let Some(chunk) = b.get(1..).and_then(<[u8]>::first_chunk::<16>) {
-        let mask0 = simd::non_valid_mask_16(chunk);
-        if mask0 != 0 {
-          let tz1 = mask0.trailing_zeros() as usize;
-          let slash = 1 + tz1;
-          if b[slash] == b'/' && tz1 > 0 && !is_dot_segment(&b[1..slash]) {
-            let rem_mask = mask0 & !(1u32 << tz1);
-            if rem_mask == 0
-              && simd::scan_valid_from(b, 17) == len
-              && len > slash + 1
-              && !is_dot_segment(&b[slash + 1..len])
-            {
-              return Ok(Self { full: raw });
-            }
-          }
-        } else {
-          let slash = simd::scan_valid_from(b, 17);
-          if slash < len
-            && b[slash] == b'/'
-            && simd::scan_valid_from(b, slash + 1) == len
-            && len > slash + 1
-            && !is_dot_segment(&b[slash + 1..len])
-          {
-            return Ok(Self { full: raw });
-          }
-        }
-      } else {
-        let slash = simd::scan_valid_scalar(b, 1);
-        if slash < len && b[slash] == b'/' {
-          let scope_bytes = &b[1..slash];
-          if !scope_bytes.is_empty() && !is_dot_segment(scope_bytes) {
-            let end = simd::scan_valid_scalar(b, slash + 1);
-            if end == len {
-              let name_bytes = &b[slash + 1..len];
-              if !name_bytes.is_empty() && !is_dot_segment(name_bytes) {
-                return Ok(Self { full: raw });
-              }
-            }
-          }
-        }
-      }
-    } else if len >= 16 {
-      if simd::scan_valid_from(b, 0) == len {
-        return Ok(Self { full: raw });
-      }
-    } else if simd::scan_valid_scalar(b, 0) == len && !is_dot_segment(b) {
+    if scan_ascii_ident_end(b) == Some(b.len()) {
       return Ok(Self { full: raw });
     }
     Self::parse_slow(raw)
@@ -590,80 +582,24 @@ impl fmt::Display for Range<'_> {
   }
 }
 
-/// Strictly split `raw` into `(ident, reference, at)` at its package-level `@`
-/// separator in a single pass using 16-byte SSE2/NEON SIMD with mask reuse for
-/// scoped idents.
+/// Strictly validate the ident prefix of `raw` and return the byte offset of
+/// its package-level `@` separator.
 #[inline]
-pub(crate) fn split_ident_and_ref_strict(
-  raw: &str,
-) -> Result<(Ident<'_>, &str, usize), SyntaxError> {
+pub(crate) fn find_ident_ref_sep_strict(raw: &str) -> Result<usize, SyntaxError> {
   let b = raw.as_bytes();
-  let len = b.len();
-  if len == 0 {
+  if b.is_empty() {
     return Err(SyntaxError::new(SyntaxErrorKind::EmptyInput, 0));
   }
-  if b[0] == b'@' {
-    if let Some(chunk) = b.get(1..).and_then(<[u8]>::first_chunk::<16>) {
-      let mask0 = simd::non_valid_mask_16(chunk);
-      if mask0 != 0 {
-        let tz1 = mask0.trailing_zeros() as usize;
-        let slash = 1 + tz1;
-        if b[slash] == b'/' && tz1 > 0 && !is_dot_segment(&b[1..slash]) {
-          let rem_mask = mask0 & !(1u32 << tz1);
-          let at = if rem_mask != 0 {
-            1 + rem_mask.trailing_zeros() as usize
-          } else {
-            simd::scan_valid_from(b, 17)
-          };
-          if at < len && b[at] == b'@' {
-            let name_bytes = &b[slash + 1..at];
-            if !name_bytes.is_empty() && !is_dot_segment(name_bytes) {
-              return finish_split_ref(raw, b, at);
-            }
-          }
-        }
-      } else {
-        let slash = simd::scan_valid_from(b, 17);
-        if slash < len && b[slash] == b'/' {
-          let at = simd::scan_valid_from(b, slash + 1);
-          if at < len && b[at] == b'@' {
-            let name_bytes = &b[slash + 1..at];
-            if !name_bytes.is_empty() && !is_dot_segment(name_bytes) {
-              return finish_split_ref(raw, b, at);
-            }
-          }
-        }
-      }
-    } else {
-      let slash = simd::scan_valid_scalar(b, 1);
-      if slash < len && b[slash] == b'/' {
-        let scope_bytes = &b[1..slash];
-        if !scope_bytes.is_empty() && !is_dot_segment(scope_bytes) {
-          let at = simd::scan_valid_scalar(b, slash + 1);
-          if at < len && b[at] == b'@' {
-            let name_bytes = &b[slash + 1..at];
-            if !name_bytes.is_empty() && !is_dot_segment(name_bytes) {
-              return finish_split_ref(raw, b, at);
-            }
-          }
-        }
-      }
-    }
-  } else {
-    let at = simd::scan_valid_from(b, 0);
-    if at < len && b[at] == b'@' && at > 0 && !is_dot_segment(&b[..at]) {
-      return finish_split_ref(raw, b, at);
-    }
+  if let Some(at) = scan_ascii_ident_end(b)
+    && b.get(at) == Some(&b'@')
+  {
+    return validate_ref_after_at(b, at);
   }
-  split_ident_and_ref_slow(raw)
+  find_ident_ref_sep_slow(raw)
 }
 
 #[inline]
-fn finish_split_ref<'a>(
-  raw: &'a str,
-  b: &[u8],
-  at: usize,
-) -> Result<(Ident<'a>, &'a str, usize), SyntaxError> {
+fn validate_ref_after_at(b: &[u8], at: usize) -> Result<usize, SyntaxError> {
   let ref_start = at + 1;
   if ref_start == b.len() {
     return Err(SyntaxError::new(SyntaxErrorKind::EmptyReference, ref_start));
@@ -671,11 +607,11 @@ fn finish_split_ref<'a>(
   if b[ref_start] == b'@' {
     return Err(SyntaxError::new(SyntaxErrorKind::ExtraSeparator, ref_start));
   }
-  Ok((Ident::new(&raw[..at]), &raw[ref_start..], at))
+  Ok(at)
 }
 
 #[cold]
-fn split_ident_and_ref_slow(raw: &str) -> Result<(Ident<'_>, &str, usize), SyntaxError> {
+fn find_ident_ref_sep_slow(raw: &str) -> Result<usize, SyntaxError> {
   let b = raw.as_bytes();
   let at = if b[0] == b'@' {
     let Some(slash) = memchr::memchr(b'/', b) else {
@@ -692,30 +628,8 @@ fn split_ident_and_ref_slow(raw: &str) -> Result<(Ident<'_>, &str, usize), Synta
     memchr::memchr(b'@', b)
       .ok_or_else(|| SyntaxError::new(SyntaxErrorKind::MissingSeparator, raw.len()))?
   };
-  let ident = Ident::parse_slow(&raw[..at])?;
-  let rest = &raw[at + 1..];
-  if rest.is_empty() {
-    return Err(SyntaxError::new(SyntaxErrorKind::EmptyReference, at + 1));
-  }
-  if rest.starts_with('@') {
-    return Err(SyntaxError::new(SyntaxErrorKind::ExtraSeparator, at + 1));
-  }
-  Ok((ident, rest, at))
-}
-
-/// Leniently locate the reference suffix of `raw` even when the ident is malformed,
-/// so `protocol_hint()` never silently drops a patch-shaped resolution.
-fn lenient_reference(raw: &str) -> Option<&str> {
-  let b = raw.as_bytes();
-  let at = if b.first() == Some(&b'@') {
-    memchr::memchr(b'/', b)
-      .and_then(|sl| memchr::memchr(b'@', &b[sl + 1..]).map(|i| sl + 1 + i))
-      .or_else(|| memchr::memchr(b'@', b.get(1..)?).map(|i| i + 1))
-  } else {
-    memchr::memchr(b'@', b)
-  }?;
-  let rest = raw[at + 1..].trim_start_matches('@');
-  (!rest.is_empty()).then_some(rest)
+  let _ = Ident::parse_slow(&raw[..at])?;
+  validate_ref_after_at(b, at)
 }
 
 /// A descriptor: an [`Ident`] plus a range, e.g. `@babel/core@npm:^7.0.0`
@@ -747,11 +661,12 @@ impl<'a> Descriptor<'a> {
   }
 
   /// Strictly parse a standalone descriptor string (`<ident>@<range>`).
+  #[inline]
   pub fn parse(raw: &'a str) -> Result<Self, SyntaxError> {
     if raw.len() > MAX_INPUT_LEN {
       return Err(SyntaxError::new(SyntaxErrorKind::InvalidIdent, 0));
     }
-    let (_, _, at) = split_ident_and_ref_strict(raw)?;
+    let at = find_ident_ref_sep_strict(raw)?;
     Ok(Self {
       text: raw,
       name_len: ByteLen::from_usize(at),
@@ -865,8 +780,8 @@ impl<'a> Locator<'a> {
   /// Strictly parse a locator string (`<ident>@<reference>`), validating the
   /// ident and rejecting missing or extra `@` separators and empty references.
   pub fn parse(raw: &'a str) -> Result<Self, SyntaxError> {
-    let (ident, reference, _) = split_ident_and_ref_strict(raw)?;
-    Ok(Self::new(ident, reference))
+    let at = find_ident_ref_sep_strict(raw)?;
+    Ok(Self::new(Ident::new(&raw[..at]), &raw[at + 1..]))
   }
 
   /// Returns the [`Ident`] of the locator (e.g. `@scope/package`).
@@ -1047,16 +962,16 @@ impl<'s> ResolutionView<'s> {
     match self.cached {
       ResProto::Workspace => Some(ProtocolHint::Protocol(Protocol::Workspace)),
       ResProto::Npm => Some(ProtocolHint::Protocol(Protocol::Npm)),
-      ResProto::Unset => {
-        let reference = lenient_reference(self.raw)?;
-        Some(match Reference::new(reference).effective() {
-          Ok(eff) => ProtocolHint::Protocol(eff.protocol()),
-          Err(err) if err.kind() == SyntaxErrorKind::VirtualDepthExceeded => {
-            ProtocolHint::VirtualDepthExceeded
-          }
-          Err(_) => ProtocolHint::MalformedVirtual,
-        })
-      }
+      ResProto::Unset => match self.effective_reference() {
+        Ok(eff) => Some(ProtocolHint::Protocol(eff.protocol())),
+        Err(err) => match err.kind() {
+          SyntaxErrorKind::EmptyInput
+          | SyntaxErrorKind::MissingSeparator
+          | SyntaxErrorKind::EmptyReference => None,
+          SyntaxErrorKind::VirtualDepthExceeded => Some(ProtocolHint::VirtualDepthExceeded),
+          _ => Some(ProtocolHint::MalformedVirtual),
+        },
+      },
     }
   }
 }
