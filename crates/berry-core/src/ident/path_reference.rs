@@ -1,7 +1,7 @@
 //! Typed path-based Yarn references (`link:`, `portal:`, `file:`) split into
 //! a validated [`ReferencePath`] and optional `::` [`Bindings`].
 
-use crate::ident::bindings::{BindingParam, Bindings, parse_binding_param};
+use crate::ident::bindings::{BindingParam, Bindings};
 use crate::ident::decoded_locator::DecodedLocator;
 use crate::ident::{SyntaxError, SyntaxErrorKind};
 use std::fmt;
@@ -121,12 +121,7 @@ impl<'s> PathReference<'s> {
   /// Lazily iterate the ordered `::` binding parameters, if any.
   #[inline]
   pub fn params(self) -> impl Iterator<Item = Result<BindingParam<'s>, SyntaxError>> {
-    self
-      .bindings
-      .filter(|b| !b.is_empty())
-      .into_iter()
-      .flat_map(|b| b.as_str().split('&'))
-      .map(parse_binding_param)
+    self.bindings.into_iter().flat_map(Bindings::params)
   }
 
   /// Extract and strictly validate the single `locator=` binding, if present.

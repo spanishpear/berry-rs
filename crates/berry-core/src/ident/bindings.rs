@@ -201,11 +201,23 @@ impl<'s> Bindings<'s> {
   /// decoding `+` as space and `%XX` strictly.
   #[inline]
   pub fn params(self) -> impl Iterator<Item = Result<BindingParam<'s>, SyntaxError>> {
+    self.params_with_offsets().map(|res| res.map(|(_, p)| p))
+  }
+
+  #[inline]
+  fn params_with_offsets(
+    self,
+  ) -> impl Iterator<Item = Result<(usize, BindingParam<'s>), SyntaxError>> {
     let items = (!self.raw.is_empty()).then_some(self.raw);
     items
       .into_iter()
       .flat_map(|p| p.split('&'))
-      .map(parse_binding_param)
+      .scan(0usize, |offset, raw| {
+        let start = *offset;
+        *offset += raw.len() + 1;
+        Some((start, raw))
+      })
+      .map(|(start, raw)| parse_binding_param(raw, start).map(|param| (start, param)))
   }
 
   /// Return the raw undecoded value of the first non-empty `hash=...` parameter.
@@ -231,16 +243,17 @@ impl<'s> Bindings<'s> {
   /// `locator` parameters, or any [`SyntaxError`] from [`DecodedLocator::parse`].
   pub fn locator(self) -> Result<Option<DecodedLocator<'s>>, SyntaxError> {
     let mut found: Option<DecodedLocator<'s>> = None;
-    for param in self.params() {
-      let (key, value, _) = param?.into_parts();
+    for item in self.params_with_offsets() {
+      let (offset, param) = item?;
+      let (key, value, _) = param.into_parts();
       if key != "locator" {
         continue;
       }
       if found.is_some() {
-        return Err(SyntaxError::new(SyntaxErrorKind::InvalidBinding, 0));
+        return Err(SyntaxError::new(SyntaxErrorKind::InvalidBinding, offset));
       }
       let Some(val) = value else {
-        return Err(SyntaxError::new(SyntaxErrorKind::InvalidBinding, 0));
+        return Err(SyntaxError::new(SyntaxErrorKind::InvalidBinding, offset));
       };
       found = Some(DecodedLocator::parse(val.into_cow())?);
     }
@@ -267,15 +280,16 @@ impl AsRef<str> for Bindings<'_> {
   }
 }
 
-/// Parse one `&`-delimited query parameter or bare flag from `::params`.
+/// Parse one `&`-delimited query parameter or bare flag from `::params`,
+/// reporting error byte offsets relative to the full `Bindings` string.
 #[inline]
-pub(super) fn parse_binding_param(raw: &str) -> Result<BindingParam<'_>, SyntaxError> {
+fn parse_binding_param(raw: &str, base_offset: usize) -> Result<BindingParam<'_>, SyntaxError> {
   if let Some((raw_key, raw_val)) = raw.split_once('=') {
-    let key = BindingKey(percent_decode_with_offset(raw_key, true, 0)?);
+    let key = BindingKey(percent_decode_with_offset(raw_key, true, base_offset)?);
     let value = BindingValue(percent_decode_with_offset(
       raw_val,
       true,
-      raw_key.len() + 1,
+      base_offset + raw_key.len() + 1,
     )?);
     Ok(BindingParam {
       key,
@@ -283,7 +297,7 @@ pub(super) fn parse_binding_param(raw: &str) -> Result<BindingParam<'_>, SyntaxE
       raw,
     })
   } else {
-    let key = BindingKey(percent_decode_with_offset(raw, true, 0)?);
+    let key = BindingKey(percent_decode_with_offset(raw, true, base_offset)?);
     Ok(BindingParam {
       key,
       value: None,

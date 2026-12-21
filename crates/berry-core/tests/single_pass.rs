@@ -1411,3 +1411,72 @@ fn ident_and_locator_parse_lengths_and_invalid_bytes() {
     }
   }
 }
+
+#[test]
+fn bindings_multi_param_error_offsets_are_input_relative() {
+  use berry::{Bindings, Reference, SyntaxErrorKind};
+
+  // Invalid percent-encoding in value of a later parameter: "x=ok&bad=%ZZ" -> '%' at 9.
+  let err = Bindings::new("x=ok&bad=%ZZ")
+    .params()
+    .nth(1)
+    .unwrap()
+    .unwrap_err();
+  assert_eq!(err.kind(), SyntaxErrorKind::InvalidPercentEncoding);
+  assert_eq!(err.offset(), 9);
+
+  // Invalid percent-encoding in key of a later parameter: "a=1&b%ZZ=2" -> '%' at 5.
+  let err = Bindings::new("a=1&b%ZZ=2")
+    .params()
+    .nth(1)
+    .unwrap()
+    .unwrap_err();
+  assert_eq!(err.kind(), SyntaxErrorKind::InvalidPercentEncoding);
+  assert_eq!(err.offset(), 5);
+
+  // Invalid percent-encoding in a bare flag after earlier params: "a=1&flag%2" -> '%' at 8.
+  let err = Bindings::new("a=1&flag%2")
+    .params()
+    .nth(1)
+    .unwrap()
+    .unwrap_err();
+  assert_eq!(err.kind(), SyntaxErrorKind::InvalidPercentEncoding);
+  assert_eq!(err.offset(), 8);
+
+  // Empty segment between '&' delimiters preserves exact offsets: "a=1&&b=%ZZ" -> '%' at 7.
+  let err = Bindings::new("a=1&&b=%ZZ")
+    .params()
+    .nth(2)
+    .unwrap()
+    .unwrap_err();
+  assert_eq!(err.kind(), SyntaxErrorKind::InvalidPercentEncoding);
+  assert_eq!(err.offset(), 7);
+
+  // Bare and duplicate locator bindings report the offending parameter's offset.
+  let err = Bindings::new("a=1&locator").locator().unwrap_err();
+  assert_eq!(err.kind(), SyntaxErrorKind::InvalidBinding);
+  assert_eq!(err.offset(), 4);
+
+  let err = Bindings::new("locator=a%40npm%3A1&locator=b%40npm%3A2")
+    .locator()
+    .unwrap_err();
+  assert_eq!(err.kind(), SyntaxErrorKind::InvalidBinding);
+  assert_eq!(err.offset(), 20);
+
+  // PathReference::params and Patch::params report the same bindings-relative offsets.
+  let portal = Reference::new("portal:./pkg::x=ok&bad=%ZZ")
+    .portal()
+    .unwrap()
+    .unwrap();
+  let err = portal.params().nth(1).unwrap().unwrap_err();
+  assert_eq!(err.kind(), SyntaxErrorKind::InvalidPercentEncoding);
+  assert_eq!(err.offset(), 9);
+
+  let patch = Reference::new("patch:foo@npm%3A1.0.0#./x.patch::x=ok&bad=%ZZ")
+    .patch()
+    .unwrap()
+    .unwrap();
+  let err = patch.params().nth(1).unwrap().unwrap_err();
+  assert_eq!(err.kind(), SyntaxErrorKind::InvalidPercentEncoding);
+  assert_eq!(err.offset(), 9);
+}
