@@ -5,6 +5,7 @@ description.workspace = true
 edition.workspace     = true
 license.workspace     = true
 name                  = "berry"
+readme.workspace      = true
 repository.workspace  = true
 version               = "0.10.0"
 

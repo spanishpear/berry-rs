@@ -8,6 +8,7 @@ resolver = "2"
   description = "A simple yarn berry lockfile parser"
   edition     = "2024"
   license     = "MIT OR Apache-2.0"
+  readme      = "README.md"
   repository  = "https://github.com/spanishpear/berry"
   version     = "0.10.0"
 
