@@ -6,8 +6,10 @@
 //! UTF-8, rejects NUL bytes (`\0` / `%00`), and strips trailing archive
 //! bindings without allocating.
 
+use crate::ident::bindings::DecodedLocator;
+use crate::ident::patch::MAX_PATCH_DEPTH;
 use crate::ident::percent::{decode_hex_pair, percent_decode_with_offset};
-use crate::ident::{SyntaxError, SyntaxErrorKind};
+use crate::ident::{Locator, SyntaxError, SyntaxErrorKind};
 use std::borrow::Cow;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -217,6 +219,59 @@ impl<'s> PatchBase<'s> {
       return Cow::Borrowed(self.raw_base);
     }
     percent_decode_with_offset(self.raw_base, false, 0).unwrap_or(Cow::Borrowed(self.raw_base))
+  }
+
+  /// Decode and strictly parse this base as a [`DecodedLocator`].
+  ///
+  /// Avoids heap allocation when [`Self::has_escapes`] is `false`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxError`] if the decoded base is not a valid `<ident>@<reference>`.
+  #[inline]
+  pub fn locator(self) -> Result<DecodedLocator<'s>, SyntaxError> {
+    DecodedLocator::parse(self.decode())
+  }
+
+  /// Decode this base, unwrap any nested `patch:` and `virtual:` layers (up to
+  /// [`MAX_PATCH_DEPTH`] / [`crate::ident::MAX_VIRTUAL_DEPTH`]), and strip any
+  /// trailing `::` archive bindings to return the innermost effective
+  /// [`DecodedLocator`].
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxError`] if any layer is not a valid locator, has malformed
+  /// `virtual:` / `patch:` syntax, or exceeds nesting depth limits.
+  #[inline]
+  pub fn effective_locator(self) -> Result<DecodedLocator<'s>, SyntaxError> {
+    self.effective_locator_with_limit(MAX_PATCH_DEPTH)
+  }
+
+  /// Internal helper bounding nested `patch:` unwrapping by `max_depth`.
+  pub(crate) fn effective_locator_with_limit(
+    self,
+    max_depth: usize,
+  ) -> Result<DecodedLocator<'s>, SyntaxError> {
+    let mut current = self.decode();
+    for depth in 0..=max_depth {
+      let loc = Locator::parse(current.as_ref())?;
+      let eff = loc.reference().effective()?;
+      if let Some(inner_patch) = eff.patch()? {
+        if depth == max_depth {
+          return Err(SyntaxError::new(SyntaxErrorKind::PatchDepthExceeded, 0));
+        }
+        let next_base = inner_patch.base()?;
+        current = Cow::Owned(next_base.decode().into_owned());
+      } else {
+        let stripped = eff.without_bindings();
+        if stripped.as_str() == loc.reference_str() {
+          return DecodedLocator::parse(current);
+        }
+        let rebuilt = format!("{}@{}", loc.ident().as_str(), stripped.as_str());
+        return DecodedLocator::parse(Cow::Owned(rebuilt));
+      }
+    }
+    Err(SyntaxError::new(SyntaxErrorKind::PatchDepthExceeded, 0))
   }
 }
 

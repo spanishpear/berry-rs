@@ -79,8 +79,9 @@ pub use graph::{
 };
 #[doc(inline)]
 pub use ident::{
-  Descriptor, Ident, Locator, NpmAlias, OwnedPatchLayer, Patch, PatchBase, PatchBaseBytes,
-  PatchChain, PatchDescriptor, PatchParam, PatchSpec, PatchSpecs, Protocol, Range, Reference,
+  BindingParam, Bindings, DecodedLocator, Descriptor, Ident, Locator, NpmAlias, OwnedPatchLayer,
+  Patch, PatchBase, PatchBaseBytes, PatchChain, PatchDescriptor, PatchParam, PatchSpec,
+  PatchSpecKind, PatchSpecs, PathReference, Protocol, ProtocolHint, Range, Reference,
   ResolutionView, SyntaxError, SyntaxErrorKind, Virtual, WorkspaceSelector, package_name_from_key,
   percent_decode, percent_decode_query,
 };

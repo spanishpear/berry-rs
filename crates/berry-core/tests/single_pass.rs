@@ -418,7 +418,10 @@ fn berry_owned_grammar_references_aliases_and_lazy_patches() {
   let lf = berry::parse(&malformed_src).unwrap();
   let res = lf.entry(EntryId::new(0)).unwrap().resolution().unwrap();
   assert!(res.locator().is_err());
-  assert_eq!(res.protocol_hint(), Some(Protocol::Patch));
+  assert_eq!(
+    res.protocol_hint(),
+    Some(berry::ProtocolHint::Protocol(Protocol::Patch))
+  );
 
   // Patch grammar:
   // - strip `::params` before splitting `source#selector`
@@ -808,4 +811,495 @@ fn owned_index_is_send_sync_static_and_supports_opt_in_tables() {
   assert_eq!(recovered.len(), 2);
 
   drop(std::fs::remove_file(&tmp));
+}
+
+#[test]
+fn single_pass_ident_and_locator_error_parity() {
+  use berry::SyntaxErrorKind;
+
+  for (raw, kind, offset) in [
+    ("", SyntaxErrorKind::EmptyInput, 0),
+    ("@", SyntaxErrorKind::InvalidIdent, 0),
+    ("@scope", SyntaxErrorKind::InvalidIdent, 0),
+    ("@scope/pkg", SyntaxErrorKind::MissingSeparator, 10),
+    ("@bad scope/pkg", SyntaxErrorKind::MissingSeparator, 14),
+    ("@bad scope/pkg@npm:1", SyntaxErrorKind::InvalidIdent, 0),
+    ("no-at", SyntaxErrorKind::MissingSeparator, 5),
+    ("a b", SyntaxErrorKind::MissingSeparator, 3),
+    ("a b@npm:1", SyntaxErrorKind::InvalidIdent, 0),
+    ("@scope/pkg@", SyntaxErrorKind::EmptyReference, 11),
+    ("@scope/pkg@@npm:1", SyntaxErrorKind::ExtraSeparator, 11),
+    (".@npm:1", SyntaxErrorKind::InvalidIdent, 0),
+    ("..@npm:1", SyntaxErrorKind::InvalidIdent, 0),
+    ("@./pkg@npm:1", SyntaxErrorKind::InvalidIdent, 0),
+    ("@../pkg@npm:1", SyntaxErrorKind::InvalidIdent, 0),
+    ("@scope/.@npm:1", SyntaxErrorKind::InvalidIdent, 0),
+    ("@scope/..@npm:1", SyntaxErrorKind::InvalidIdent, 0),
+    ("@scope/a/b@npm:1", SyntaxErrorKind::InvalidIdent, 0),
+    ("a/b@npm:1", SyntaxErrorKind::InvalidIdent, 0),
+    ("pkg\u{00A0}name@npm:1", SyntaxErrorKind::InvalidIdent, 0),
+    ("@sc\u{009F}ope/pkg@npm:1", SyntaxErrorKind::InvalidIdent, 0),
+  ] {
+    let err = Locator::parse(raw).unwrap_err();
+    assert_eq!(
+      (err.kind(), err.offset()),
+      (kind, offset),
+      "Locator::parse({raw:?})"
+    );
+    let derr = Descriptor::parse(raw).unwrap_err();
+    assert_eq!(
+      (derr.kind(), derr.offset()),
+      (kind, offset),
+      "Descriptor::parse({raw:?})"
+    );
+  }
+
+  let uni = Locator::parse("@caf\u{00E9}/pkg-1.2_3@npm:1.0.0").unwrap();
+  assert_eq!(uni.ident().as_str(), "@caf\u{00E9}/pkg-1.2_3");
+  assert_eq!(uni.reference_str(), "npm:1.0.0");
+}
+
+#[test]
+fn typed_link_portal_and_reference_bindings() {
+  use berry::Range;
+
+  let link_ref = Reference::new("link:./packages/foo::locator=%40scope%2Froot%40workspace%3A.");
+  let link = link_ref.link().unwrap().unwrap();
+  assert_eq!(link.path(), "./packages/foo");
+  let loc = link.locator().unwrap().unwrap();
+  assert_eq!(loc.as_str(), "@scope/root@workspace:.");
+  assert_eq!(loc.ident().as_str(), "@scope/root");
+  assert_eq!(
+    loc.workspace_path().map(berry::WorkspacePath::as_str),
+    Some(".")
+  );
+  assert_eq!(
+    Range::from_raw(link_ref.as_str()).as_link_path(),
+    Some("./packages/foo")
+  );
+  assert_eq!(link_ref.without_bindings().as_str(), "link:./packages/foo");
+
+  let portal_ref =
+    Reference::new("portal:../bar::locator=root%40workspace%3Apackages%2Fapp&extra=1+2&flag");
+  let portal = portal_ref.portal().unwrap().unwrap();
+  assert_eq!(portal.path(), "../bar");
+  let p_loc = portal.locator().unwrap().unwrap();
+  assert_eq!(p_loc.as_str(), "root@workspace:packages/app");
+  assert_eq!(
+    p_loc.workspace_path().map(berry::WorkspacePath::as_str),
+    Some("packages/app")
+  );
+  assert_eq!(
+    Range::from_raw(portal_ref.as_str()).as_portal_path(),
+    Some("../bar")
+  );
+  let file_ref = Reference::new("file:./pkg::locator=root%40workspace%3A.");
+  let file = file_ref.file().unwrap().unwrap();
+  assert_eq!(file.path(), "./pkg");
+  assert_eq!(
+    file.locator().unwrap().unwrap().as_str(),
+    "root@workspace:."
+  );
+  assert_eq!(
+    Range::from_raw(file_ref.as_str()).as_file_path(),
+    Some("./pkg")
+  );
+  let params: Vec<_> = portal.params().collect::<Result<Vec<_>, _>>().unwrap();
+  assert_eq!(params.len(), 3);
+  assert_eq!(params[1].key.as_ref(), "extra");
+  assert_eq!(params[1].value.as_deref(), Some("1 2"));
+  assert_eq!(params[2].key.as_ref(), "flag");
+  assert_eq!(params[2].value, None);
+
+  // Plain link without bindings.
+  let plain = Reference::new("link:./plain").link().unwrap().unwrap();
+  assert_eq!(plain.path(), "./plain");
+  assert_eq!(plain.bindings(), None);
+  assert_eq!(plain.locator().unwrap(), None);
+
+  // Unencoded locator borrows cleanly and converts to owned.
+  let unencoded = Reference::new("portal:./dir::locator=root@workspace:.");
+  let decoded = unencoded.locator_binding().unwrap().unwrap();
+  assert_eq!(decoded.as_locator().ident().as_str(), "root");
+  assert_eq!(decoded.into_owned().as_str(), "root@workspace:.");
+}
+
+#[test]
+fn typed_bindings_reject_empty_paths_duplicates_and_bad_locators() {
+  use berry::SyntaxErrorKind;
+
+  for empty_path in [
+    "link:",
+    "link:::locator=root@workspace:.",
+    "portal:",
+    "portal:::locator=root@workspace:.",
+  ] {
+    let r = Reference::new(empty_path);
+    let err = if empty_path.starts_with("link:") {
+      r.link().unwrap_err()
+    } else {
+      r.portal().unwrap_err()
+    };
+    assert_eq!(err.kind(), SyntaxErrorKind::InvalidBinding, "{empty_path}");
+  }
+  assert_eq!(
+    Reference::new("link:./a::locator")
+      .locator_binding()
+      .unwrap_err()
+      .kind(),
+    SyntaxErrorKind::InvalidBinding
+  );
+  assert_eq!(
+    Reference::new("link:./a::locator=a@npm:1&locator=b@npm:2")
+      .locator_binding()
+      .unwrap_err()
+      .kind(),
+    SyntaxErrorKind::InvalidBinding
+  );
+  assert_eq!(
+    Reference::new("link:./a::locator=not-a-locator")
+      .locator_binding()
+      .unwrap_err()
+      .kind(),
+    SyntaxErrorKind::MissingSeparator
+  );
+  assert_eq!(
+    Reference::new("link:./a::locator=")
+      .locator_binding()
+      .unwrap_err()
+      .kind(),
+    SyntaxErrorKind::EmptyInput
+  );
+  assert_eq!(
+    Reference::new("link:./a::bad=%ZZ&locator=a@npm:1")
+      .locator_binding()
+      .unwrap_err()
+      .kind(),
+    SyntaxErrorKind::InvalidPercentEncoding
+  );
+}
+
+#[test]
+fn resolution_view_workspace_path_effective_reference_and_protocol_hint() {
+  use berry::ident::MAX_VIRTUAL_DEPTH;
+  use berry::{ProtocolHint, ResolutionView, SyntaxErrorKind};
+  use std::fmt::Write as _;
+
+  let ws = ResolutionView::new("@scope/app@virtual:abc123#workspace:packages/app");
+  assert_eq!(
+    ws.workspace_path().map(berry::WorkspacePath::as_str),
+    Some("packages/app")
+  );
+  assert_eq!(
+    ws.effective_reference().unwrap().as_str(),
+    "workspace:packages/app"
+  );
+  assert_eq!(
+    ws.protocol_hint(),
+    Some(ProtocolHint::Protocol(Protocol::Workspace))
+  );
+  assert_eq!(
+    ws.protocol_hint().and_then(ProtocolHint::protocol),
+    Some(Protocol::Workspace)
+  );
+  assert!(!ws.protocol_hint().unwrap().is_virtual_error());
+
+  // Semver workspace range is NOT a workspace directory path.
+  let ws_range = ResolutionView::new("pkg@workspace:^");
+  assert_eq!(ws_range.workspace_path(), None);
+  assert_eq!(
+    ws_range.protocol_hint(),
+    Some(ProtocolHint::Protocol(Protocol::Workspace))
+  );
+
+  // Malformed virtuals are explicitly classified as MalformedVirtual, never Protocol::Virtual.
+  for bad in [
+    "pkg@virtual:nohash",
+    "pkg@virtual:#npm:1.0.0",
+    "pkg@virtual:id#",
+  ] {
+    let rv = ResolutionView::new(bad);
+    assert_eq!(
+      rv.effective_reference().unwrap_err().kind(),
+      SyntaxErrorKind::InvalidVirtual,
+      "{bad}"
+    );
+    assert_eq!(rv.workspace_path(), None);
+    assert_eq!(rv.protocol_hint(), Some(ProtocolHint::MalformedVirtual));
+    assert_eq!(rv.protocol_hint().and_then(ProtocolHint::protocol), None);
+    assert!(rv.protocol_hint().unwrap().is_virtual_error());
+  }
+
+  // Exactly MAX_VIRTUAL_DEPTH layers succeeds; MAX_VIRTUAL_DEPTH + 1 reports VirtualDepthExceeded.
+  let mut at_limit = String::from("pkg@");
+  for i in 0..MAX_VIRTUAL_DEPTH {
+    let _ = write!(at_limit, "virtual:id{i}#");
+  }
+  at_limit.push_str("npm:1.0.0");
+  let rv_ok = ResolutionView::new(&at_limit);
+  assert_eq!(rv_ok.effective_reference().unwrap().as_str(), "npm:1.0.0");
+  assert_eq!(
+    rv_ok.protocol_hint(),
+    Some(ProtocolHint::Protocol(Protocol::Npm))
+  );
+
+  let mut over_limit = String::from("pkg@");
+  for i in 0..=MAX_VIRTUAL_DEPTH {
+    let _ = write!(over_limit, "virtual:id{i}#");
+  }
+  over_limit.push_str("npm:1.0.0");
+  let rv_over = ResolutionView::new(&over_limit);
+  assert_eq!(
+    rv_over.effective_reference().unwrap_err().kind(),
+    SyntaxErrorKind::VirtualDepthExceeded
+  );
+  assert_eq!(rv_over.workspace_path(), None);
+  assert_eq!(
+    rv_over.protocol_hint(),
+    Some(ProtocolHint::VirtualDepthExceeded)
+  );
+  assert!(rv_over.protocol_hint().unwrap().is_virtual_error());
+
+  // Missing separator / empty input / empty reference.
+  assert_eq!(
+    ResolutionView::new("")
+      .effective_reference()
+      .unwrap_err()
+      .kind(),
+    SyntaxErrorKind::EmptyInput
+  );
+  assert_eq!(
+    ResolutionView::new("no-at")
+      .effective_reference()
+      .unwrap_err()
+      .kind(),
+    SyntaxErrorKind::MissingSeparator
+  );
+  assert_eq!(
+    ResolutionView::new("pkg@")
+      .effective_reference()
+      .unwrap_err()
+      .kind(),
+    SyntaxErrorKind::EmptyReference
+  );
+}
+
+#[test]
+fn patch_spec_kind_workspace_locator_and_nested_base_unwrapping() {
+  use berry::{PatchBase, PatchDescriptor, PatchSpecKind, SyntaxErrorKind};
+
+  let p = Patch::parse(
+    "patch:pkg@npm%3A1.0.0#builtin<compat/typescript>&optional!~/.yarn/patches/a.patch&./rel.patch&~::locator=root%40workspace%3A.&version=1.0.0",
+  )
+  .unwrap();
+  let specs: Vec<_> = p.specs().collect();
+  assert_eq!(specs.len(), 4);
+  assert_eq!(specs[0].kind(), PatchSpecKind::Builtin("compat/typescript"));
+  assert!(specs[0].is_builtin());
+  assert_eq!(
+    specs[1].kind(),
+    PatchSpecKind::ProjectRelative(".yarn/patches/a.patch")
+  );
+  assert!(specs[1].optional);
+  assert_eq!(
+    specs[2].kind(),
+    PatchSpecKind::LocatorRelative("./rel.patch")
+  );
+  assert_eq!(specs[3].kind(), PatchSpecKind::LocatorRelative("~"));
+
+  let ws_loc = p.workspace_locator().unwrap().unwrap();
+  assert_eq!(ws_loc.as_str(), "root@workspace:.");
+  assert_eq!(
+    ws_loc.workspace_path().map(berry::WorkspacePath::as_str),
+    Some(".")
+  );
+
+  let chain = p.unwrap_sources().unwrap();
+  assert_eq!(chain.layers.len(), 1);
+  assert_eq!(
+    chain.layers[0]
+      .workspace_locator()
+      .unwrap()
+      .unwrap()
+      .as_str(),
+    "root@workspace:."
+  );
+
+  // Duplicate or bare locator= on OwnedPatchLayer is rejected.
+  let dup =
+    Patch::parse("patch:pkg@npm%3A1.0.0#./a.patch::locator=a@workspace:.&locator=b@workspace:.")
+      .unwrap();
+  assert_eq!(
+    dup.workspace_locator().unwrap_err().kind(),
+    SyntaxErrorKind::InvalidBinding
+  );
+  let dup_chain = dup.unwrap_sources().unwrap();
+  assert_eq!(
+    dup_chain.layers[0].workspace_locator().unwrap_err().kind(),
+    SyntaxErrorKind::InvalidBinding
+  );
+
+  // Nested patch + virtual + archive bindings unwrap cleanly via PatchBase, Patch, and PatchDescriptor.
+  let nested_raw = "patch:pkg@patch%3Apkg%40virtual%253Aabc%2523npm%253A1.0.0%253A%253A__archiveUrl%253Dhttps%25253A%25252F%25252Fex.com%23.%2Finner.patch#./outer.patch::version=1.0.0";
+  let nested_patch = Patch::parse(nested_raw).unwrap();
+  let eff = nested_patch.effective_base().unwrap();
+  assert_eq!(eff.as_str(), "pkg@npm:1.0.0");
+
+  let nested_chain = nested_patch.unwrap_sources().unwrap();
+  assert_eq!(
+    nested_chain.effective_base_locator().unwrap().to_string(),
+    "pkg@npm:1.0.0"
+  );
+
+  let pd = PatchDescriptor::parse("patch:patch:pkg@virtual%3Adeadbeef%23npm%3A2.0.0%3A%3A__archiveUrl=https%3A%2F%2Fex.com#./fix.patch").unwrap();
+  assert_eq!(pd.nesting_depth(), 2);
+  assert_eq!(pd.effective_base().unwrap().as_str(), "pkg@npm:2.0.0");
+  assert_eq!(
+    pd.unwrap_sources()
+      .unwrap()
+      .effective_base_locator()
+      .unwrap()
+      .to_string(),
+    "pkg@npm:2.0.0"
+  );
+
+  let pb = PatchBase::parse("pkg@npm%3A3.0.0%3A%3Ahash=abc").unwrap();
+  assert_eq!(pb.locator().unwrap().as_str(), "pkg@npm:3.0.0");
+  assert_eq!(pb.effective_locator().unwrap().as_str(), "pkg@npm:3.0.0");
+}
+
+#[test]
+fn patch_unwrap_rejects_nul_and_enforces_exact_depth_parity() {
+  use berry::{PatchDescriptor, SyntaxErrorKind};
+
+  let nul_patch = Patch::parse("patch:pkg@npm%3A1.0.0%00#./fix.patch").unwrap();
+  assert_eq!(
+    nul_patch.unwrap_sources().unwrap_err().kind(),
+    SyntaxErrorKind::InvalidPatch
+  );
+  let nul_pd = PatchDescriptor::parse("patch:pkg@npm%3A1.0.0%00#./fix.patch").unwrap();
+  assert_eq!(
+    nul_pd.unwrap_sources().unwrap_err().kind(),
+    SyntaxErrorKind::InvalidPatch
+  );
+
+  // Exact MAX_PATCH_DEPTH parity between unwrap_sources() and effective_base()
+  // for both Patch and PatchDescriptor.
+  let wrap_patch = |depth: usize| -> String {
+    let mut cur = "pkg@npm:1.0.0".to_owned();
+    for _ in 0..depth {
+      let encoded = cur
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace(':', "%3A")
+        .replace('@', "%40");
+      cur = format!("pkg@patch:{encoded}#./p.patch");
+    }
+    cur
+  };
+  let at_max = wrap_patch(berry::ident::MAX_PATCH_DEPTH);
+  let p_at_max = Locator::parse(&at_max)
+    .unwrap()
+    .reference()
+    .patch()
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    p_at_max.unwrap_sources().unwrap().layers.len(),
+    berry::ident::MAX_PATCH_DEPTH
+  );
+  assert_eq!(p_at_max.effective_base().unwrap().as_str(), "pkg@npm:1.0.0");
+
+  let over_max = wrap_patch(berry::ident::MAX_PATCH_DEPTH + 1);
+  let p_over_max = Locator::parse(&over_max)
+    .unwrap()
+    .reference()
+    .patch()
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    p_over_max.unwrap_sources().unwrap_err().kind(),
+    SyntaxErrorKind::PatchDepthExceeded
+  );
+  assert_eq!(
+    p_over_max.effective_base().unwrap_err().kind(),
+    SyntaxErrorKind::PatchDepthExceeded
+  );
+
+  // PatchDescriptor with 2 leading `patch:` prefixes + (MAX_PATCH_DEPTH - 2) inner layers
+  // hits exact MAX_PATCH_DEPTH; one more inner layer exceeds MAX_PATCH_DEPTH in both APIs.
+  let inner_at_limit = wrap_patch(berry::ident::MAX_PATCH_DEPTH - 1);
+  let pd_at_limit_raw = format!(
+    "patch:{}",
+    Locator::parse(&inner_at_limit).unwrap().reference_str()
+  );
+  let pd_at_limit = PatchDescriptor::parse(&pd_at_limit_raw).unwrap();
+  assert_eq!(pd_at_limit.nesting_depth(), 2);
+  assert!(pd_at_limit.unwrap_sources().is_ok());
+  assert_eq!(
+    pd_at_limit.effective_base().unwrap().as_str(),
+    "pkg@npm:1.0.0"
+  );
+
+  let inner_over_limit = wrap_patch(berry::ident::MAX_PATCH_DEPTH);
+  let pd_over_limit_raw = format!(
+    "patch:{}",
+    Locator::parse(&inner_over_limit).unwrap().reference_str()
+  );
+  let pd_over_limit = PatchDescriptor::parse(&pd_over_limit_raw).unwrap();
+  assert_eq!(pd_over_limit.nesting_depth(), 2);
+  assert_eq!(
+    pd_over_limit.unwrap_sources().unwrap_err().kind(),
+    SyntaxErrorKind::PatchDepthExceeded
+  );
+  assert_eq!(
+    pd_over_limit.effective_base().unwrap_err().kind(),
+    SyntaxErrorKind::PatchDepthExceeded
+  );
+}
+
+#[test]
+fn descriptor_matches_range_and_normalized_eq() {
+  use berry::Range;
+
+  let d_npm = Descriptor::parse("lodash@npm:^4.17.21").unwrap();
+  assert!(d_npm.matches_range("^4.17.21"));
+  assert!(d_npm.matches_range("npm:^4.17.21"));
+  assert!(!d_npm.matches_range("^4.17.20"));
+  assert!(!d_npm.matches_range("workspace:^4.17.21"));
+
+  let d_imp = Descriptor::parse("lodash@^4.17.21").unwrap();
+  assert!(d_imp.matches_range("npm:^4.17.21"));
+  assert!(d_imp.matches_range("^4.17.21"));
+  assert!(Range::from_raw("^4.17.21").normalized_eq(&Range::from_raw("npm:^4.17.21")));
+
+  let d_ws = Descriptor::parse("app@workspace:^").unwrap();
+  assert!(d_ws.matches_range("workspace:^"));
+  assert!(!d_ws.matches_range("^"));
+  assert!(!d_ws.matches_range("npm:workspace:^"));
+
+  assert!(!Range::from_raw("npm:npm:1.0.0").normalized_eq(&Range::from_raw("npm:1.0.0")));
+  assert!(!Range::from_raw("file:./a").normalized_eq(&Range::from_raw("npm:file:./a")));
+  assert!(
+    Range::from_raw("npm:@scope/pkg@^1.0.0").normalized_eq(&Range::from_raw("@scope/pkg@^1.0.0"))
+  );
+}
+
+#[test]
+fn par_entries_matches_entries_below_and_above_threshold() {
+  use rayon::prelude::*;
+  use std::fmt::Write as _;
+
+  for count in [0usize, 10, 500, 1_000] {
+    let mut body = String::new();
+    for i in 0..count {
+      let _ = writeln!(body, "\"pkg-{i}@npm:1.0.0\":\n  version: 1.0.{i}\n");
+    }
+    let src = doc(&body);
+    let lf = berry::parse(&src).unwrap();
+    assert_eq!(lf.len(), count);
+    let seq: Vec<_> = lf.entries().map(|e| (e.id(), e.version())).collect();
+    let par: Vec<_> = lf.par_entries().map(|e| (e.id(), e.version())).collect();
+    assert_eq!(par, seq, "mismatch for count={count}");
+  }
 }

@@ -2,7 +2,10 @@
 
 use crate::derive::is_workspace_path;
 use crate::graph::{VirtualId, WorkspacePath};
-use crate::ident::{Ident, Patch, PatchDescriptor, Protocol, SyntaxError, SyntaxErrorKind};
+use crate::ident::{
+  Bindings, DecodedLocator, Ident, Patch, PatchDescriptor, PathReference, Protocol, SyntaxError,
+  SyntaxErrorKind,
+};
 use std::fmt;
 
 /// Maximum nesting depth for chained `virtual:` reference wrappers.
@@ -159,6 +162,12 @@ impl<'s> Reference<'s> {
 
   /// Unwrap all leading `virtual:<id>#` layers (up to [`MAX_VIRTUAL_DEPTH`])
   /// and return the effective underlying reference.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxErrorKind::InvalidVirtual`] if a `virtual:` layer is
+  /// malformed, or [`SyntaxErrorKind::VirtualDepthExceeded`] if more than
+  /// [`MAX_VIRTUAL_DEPTH`] layers are chained.
   #[inline]
   pub fn effective(self) -> Result<Self, SyntaxError> {
     let mut cur = self;
@@ -169,31 +178,87 @@ impl<'s> Reference<'s> {
       }
     }
     if cur.raw.starts_with("virtual:") {
-      Err(SyntaxError::new(SyntaxErrorKind::InvalidVirtual, 0))
+      Err(SyntaxError::new(SyntaxErrorKind::VirtualDepthExceeded, 0))
     } else {
       Ok(cur)
     }
   }
 
-  /// Leniently unwrap leading `virtual:` layers to classify the effective
-  /// protocol, even if the virtual id or inner syntax is partially malformed.
+  /// Return the `::` [`Bindings`] suffix attached to this reference, if present.
   #[inline]
-  pub(crate) fn effective_protocol_hint(self) -> Protocol {
-    let mut cur = self;
-    for _ in 0..MAX_VIRTUAL_DEPTH {
-      let Some(sel) = cur.raw.strip_prefix("virtual:") else {
-        return cur.protocol();
-      };
-      let Some(hash) = memchr::memchr(b'#', sel.as_bytes()) else {
-        return Protocol::Virtual;
-      };
-      let inner = &sel[hash + 1..];
-      if inner.is_empty() {
-        return Protocol::Virtual;
-      }
-      cur = Self::new(inner);
+  #[must_use]
+  pub fn bindings(self) -> Option<Bindings<'s>> {
+    self
+      .raw
+      .split_once("::")
+      .map(|(_, params)| Bindings::new(params))
+  }
+
+  /// Return this reference with any trailing `::` bindings stripped.
+  #[inline]
+  #[must_use]
+  pub fn without_bindings(self) -> Self {
+    match self.raw.split_once("::") {
+      Some((head, _)) => Self::new(head),
+      None => self,
     }
-    cur.protocol()
+  }
+
+  /// Extract and strictly validate a single `locator=` binding from `::` params,
+  /// if this reference carries `::` bindings.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxError`] if any binding has invalid percent-encoding, if
+  /// `locator` is bare or duplicated, or if the decoded locator is invalid.
+  #[inline]
+  pub fn locator_binding(self) -> Result<Option<DecodedLocator<'s>>, SyntaxError> {
+    self.bindings().map_or(Ok(None), Bindings::locator)
+  }
+
+  /// Parse a `link:<path>[::<bindings>]` reference.
+  ///
+  /// Returns `Ok(None)` when `self` does not use the `link:` protocol.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxErrorKind::InvalidBinding`] if the target path before `::` is empty.
+  #[inline]
+  pub fn link(self) -> Result<Option<PathReference<'s>>, SyntaxError> {
+    let Some(sel) = self.raw.strip_prefix("link:") else {
+      return Ok(None);
+    };
+    PathReference::parse_selector(sel, "link:".len()).map(Some)
+  }
+
+  /// Parse a `portal:<path>[::<bindings>]` reference.
+  ///
+  /// Returns `Ok(None)` when `self` does not use the `portal:` protocol.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxErrorKind::InvalidBinding`] if the target path before `::` is empty.
+  #[inline]
+  pub fn portal(self) -> Result<Option<PathReference<'s>>, SyntaxError> {
+    let Some(sel) = self.raw.strip_prefix("portal:") else {
+      return Ok(None);
+    };
+    PathReference::parse_selector(sel, "portal:".len()).map(Some)
+  }
+
+  /// Parse a `file:<path>[::<bindings>]` reference.
+  ///
+  /// Returns `Ok(None)` when `self` does not use the `file:` protocol.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxErrorKind::InvalidBinding`] if the target path before `::` is empty.
+  #[inline]
+  pub fn file(self) -> Result<Option<PathReference<'s>>, SyntaxError> {
+    let Some(sel) = self.raw.strip_prefix("file:") else {
+      return Ok(None);
+    };
+    PathReference::parse_selector(sel, "file:".len()).map(Some)
   }
 
   /// Classify a `workspace:` reference as either a [`WorkspacePath`] or a
@@ -212,6 +277,37 @@ impl<'s> Reference<'s> {
     } else {
       Some(WorkspaceSelector::Range(sel))
     }
+  }
+
+  /// If this is a directory-path `workspace:` reference (never `workspace:^` or
+  /// another semver range), return the validated [`WorkspacePath`].
+  #[inline]
+  #[must_use]
+  pub fn workspace_path(self) -> Option<WorkspacePath<'s>> {
+    match self.workspace_selector()? {
+      WorkspaceSelector::Path(path) => Some(path),
+      WorkspaceSelector::Range(_) => None,
+    }
+  }
+
+  /// Compare two references/ranges for equality after normalizing an implicit
+  /// `"npm:"` prefix (e.g. `"^1.2.3"` equals `"npm:^1.2.3"`, while
+  /// `"workspace:^"` does not equal `"^"`).
+  #[inline]
+  #[must_use]
+  pub fn normalized_eq(self, other: Reference<'_>) -> bool {
+    if self.raw == other.raw {
+      return true;
+    }
+    normalize_npm_range(self) == normalize_npm_range(other)
+  }
+
+  /// Return `true` if `self` equals `range` after normalizing an implicit
+  /// `"npm:"` prefix.
+  #[inline]
+  #[must_use]
+  pub fn matches_range(self, range: &str) -> bool {
+    self.normalized_eq(Reference::new(range))
   }
 
   /// Parse an `npm:` alias selector (`npm:<target>@<range>`, e.g.
@@ -300,4 +396,17 @@ impl AsRef<str> for Reference<'_> {
   fn as_ref(&self) -> &str {
     self.raw
   }
+}
+
+/// Normalize a range/reference for implicit `"npm:"` comparison.
+///
+/// Returns `(selector, is_npm_or_implicit)` so `"npm:^1.2.3"` and `"^1.2.3"`
+/// both map to `("^1.2.3", true)`, whereas `"workspace:^"` maps to
+/// `("workspace:^", false)` and `"npm:workspace:^"` maps to `("workspace:^", true)`.
+#[inline]
+fn normalize_npm_range(r: Reference<'_>) -> (&str, bool) {
+  r.raw.strip_prefix("npm:").map_or_else(
+    || (r.raw, r.protocol() == Protocol::Implicit),
+    |sel| (sel, true),
+  )
 }

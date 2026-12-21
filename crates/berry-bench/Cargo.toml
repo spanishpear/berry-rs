@@ -15,6 +15,10 @@ clap = { workspace = true }
 harness = false
 name    = "parser_benchmarks"
 
+[[bench]]
+harness = false
+name    = "ident_and_iter_benchmarks"
+
 [dev-dependencies]
 berry        = { workspace = true }
 berry-test   = { workspace = true }

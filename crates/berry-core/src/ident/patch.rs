@@ -10,6 +10,7 @@
 //! `raw_hash()`, `raw_params()`, `params()`, `base()`, or `specs()` (when the
 //! selector has no `%` escapes) performs zero heap allocations.
 
+use crate::ident::bindings::{BindingParam, Bindings, DecodedLocator};
 use crate::ident::percent::{percent_decode_with_offset, validate_percent_encoding};
 use crate::ident::{Ident, Locator, PatchBase, SyntaxError, SyntaxErrorKind};
 use std::borrow::Cow;
@@ -29,6 +30,17 @@ pub struct Patch<'s> {
   raw_params: Option<&'s str>,
   source_offset: usize,
   selector_offset: usize,
+}
+
+/// Structured target classification of a [`PatchSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PatchSpecKind<'a> {
+  /// Yarn built-in patch (`builtin<name>`), carrying the inner `name`.
+  Builtin(&'a str),
+  /// Project-root-relative patch path (`~/...`), carrying the path after `~/`.
+  ProjectRelative(&'a str),
+  /// Locator-relative patch path (e.g. `./fix.patch`, `patches/a.patch`).
+  LocatorRelative(&'a str),
 }
 
 /// One ordered patch entry inside a decoded [`Patch`] selector.
@@ -94,22 +106,41 @@ impl<'a> PatchSpec<'a> {
     }
   }
 
+  /// Classify [`Self::target`] as [`PatchSpecKind::Builtin`],
+  /// [`PatchSpecKind::ProjectRelative`] (`~/`), or [`PatchSpecKind::LocatorRelative`].
+  #[inline]
+  #[must_use]
+  pub fn kind(&self) -> PatchSpecKind<'_> {
+    let target = self.target.as_ref();
+    target
+      .strip_prefix("builtin<")
+      .and_then(|s| s.strip_suffix('>'))
+      .map_or_else(
+        || {
+          target.strip_prefix("~/").map_or(
+            PatchSpecKind::LocatorRelative(target),
+            PatchSpecKind::ProjectRelative,
+          )
+        },
+        PatchSpecKind::Builtin,
+      )
+  }
+
   /// Whether this spec names a Yarn built-in patch (`builtin<...>`).
   #[inline]
   #[must_use]
   pub fn is_builtin(&self) -> bool {
-    self.builtin_name().is_some()
+    matches!(self.kind(), PatchSpecKind::Builtin(_))
   }
 
   /// Extract the inner name of a `builtin<name>` spec, if applicable.
   #[inline]
   #[must_use]
   pub fn builtin_name(&self) -> Option<&str> {
-    self
-      .target
-      .as_ref()
-      .strip_prefix("builtin<")
-      .and_then(|s| s.strip_suffix('>'))
+    match self.kind() {
+      PatchSpecKind::Builtin(name) => Some(name),
+      PatchSpecKind::ProjectRelative(_) | PatchSpecKind::LocatorRelative(_) => None,
+    }
   }
 }
 
@@ -159,15 +190,7 @@ impl<'s> Iterator for PatchSpecs<'s> {
 }
 
 /// One ordered `::` binding parameter or bare flag from a [`Patch`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PatchParam<'s> {
-  /// Query-decoded parameter key (`+` decoded as space, `%XX` strictly decoded).
-  pub key: Cow<'s, str>,
-  /// Query-decoded parameter value, or `None` for a bare flag without `=`.
-  pub value: Option<Cow<'s, str>>,
-  /// Exact raw `&`-delimited parameter text from the original input.
-  pub raw: &'s str,
-}
+pub type PatchParam<'s> = BindingParam<'s>;
 
 /// One owned patch layer in an inside-out nested patch chain ([`PatchChain`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -187,21 +210,39 @@ impl OwnedPatchLayer {
     self.selector.split('&').map(PatchSpec::from_decoded)
   }
 
+  /// Borrow this layer's `::` [`Bindings`], if present.
+  #[inline]
+  #[must_use]
+  pub fn bindings(&self) -> Option<Bindings<'_>> {
+    self.raw_params.as_deref().map(Bindings::new)
+  }
+
   /// Lazily iterate the ordered `::` binding parameters of this layer.
   #[inline]
   pub fn params(&self) -> impl Iterator<Item = Result<PatchParam<'_>, SyntaxError>> {
-    let items = self.raw_params.as_deref().filter(|p| !p.is_empty());
-    items
-      .into_iter()
-      .flat_map(|p| p.split('&'))
-      .map(parse_param)
+    self.bindings().into_iter().flat_map(Bindings::params)
+  }
+
+  /// Extract and strictly validate the single `locator=` workspace binding of
+  /// this layer, if present.
+  ///
+  /// Enforces that `locator` is not a bare flag, is not duplicated, and decodes
+  /// to a strictly valid [`Locator`].
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxError`] on invalid percent-encoding, bare or duplicate
+  /// `locator` parameters, or an invalid decoded locator.
+  #[inline]
+  pub fn workspace_locator(&self) -> Result<Option<DecodedLocator<'_>>, SyntaxError> {
+    self.bindings().map_or(Ok(None), Bindings::locator)
   }
 
   /// Return the raw non-empty value of the first `hash=...` parameter, if present.
   #[inline]
   #[must_use]
   pub fn raw_hash(&self) -> Option<&str> {
-    raw_hash_from_params(self.raw_params.as_deref()?)
+    self.bindings()?.raw_hash()
   }
 }
 
@@ -219,6 +260,20 @@ impl PatchChain {
   #[inline]
   pub fn base_locator(&self) -> Result<Locator<'_>, SyntaxError> {
     Locator::parse(&self.base)
+  }
+
+  /// Parse [`Self::base`] as a strict [`Locator`], unwrap any leading `virtual:`
+  /// wrappers, and strip any trailing `::` archive bindings.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxError`] if [`Self::base`] is not a valid [`Locator`] or
+  /// contains a malformed or overly deep `virtual:` wrapper.
+  #[inline]
+  pub fn effective_base_locator(&self) -> Result<Locator<'_>, SyntaxError> {
+    let loc = Locator::parse(&self.base)?;
+    let eff = loc.reference().effective()?.without_bindings();
+    Ok(Locator::new(loc.ident(), eff.as_str()))
   }
 }
 
@@ -371,16 +426,34 @@ impl<'s> Patch<'s> {
     }
   }
 
+  /// Typed view of the `::` binding parameters, if present.
+  #[inline]
+  #[must_use]
+  pub const fn bindings(self) -> Option<Bindings<'s>> {
+    match self.raw_params {
+      Some(params) => Some(Bindings::new(params)),
+      None => None,
+    }
+  }
+
   /// Lazily iterate the ordered `::` binding parameters and bare flags,
   /// retaining duplicates and raw text while decoding `+` as space and `%XX`
   /// strictly.
   #[inline]
   pub fn params(self) -> impl Iterator<Item = Result<PatchParam<'s>, SyntaxError>> {
-    let items = self.raw_params.filter(|p| !p.is_empty());
-    items
-      .into_iter()
-      .flat_map(|p| p.split('&'))
-      .map(parse_param)
+    self.bindings().into_iter().flat_map(Bindings::params)
+  }
+
+  /// Extract and strictly validate the single `locator=` workspace binding,
+  /// if present.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxError`] on invalid percent-encoding, bare or duplicate
+  /// `locator` parameters, or an invalid decoded locator.
+  #[inline]
+  pub fn workspace_locator(self) -> Result<Option<DecodedLocator<'s>>, SyntaxError> {
+    self.bindings().map_or(Ok(None), Bindings::locator)
   }
 
   /// Return the raw undecoded text of the first non-empty `hash=...` parameter.
@@ -389,7 +462,25 @@ impl<'s> Patch<'s> {
   #[inline]
   #[must_use]
   pub fn raw_hash(self) -> Option<&'s str> {
-    raw_hash_from_params(self.raw_params?)
+    self.bindings()?.raw_hash()
+  }
+
+  /// Unwrap any nested `patch:` and `virtual:` layers inside [`Self::base`]
+  /// (and strip trailing `::` archive bindings) to return the innermost
+  /// effective base [`DecodedLocator`], without collecting [`OwnedPatchLayer`]s.
+  ///
+  /// Enforces the same [`MAX_PATCH_DEPTH`] total layer budget as
+  /// [`Self::unwrap_sources`].
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxError`] if any nested source is malformed or exceeds
+  /// [`MAX_PATCH_DEPTH`] / [`crate::ident::MAX_VIRTUAL_DEPTH`].
+  #[inline]
+  pub fn effective_base(self) -> Result<DecodedLocator<'s>, SyntaxError> {
+    self
+      .base()?
+      .effective_locator_with_limit(MAX_PATCH_DEPTH.saturating_sub(1))
   }
 
   /// Unwrap nested `patch:` sources (and any intermediate `virtual:` wrappers)
@@ -401,8 +492,10 @@ impl<'s> Patch<'s> {
   /// # Errors
   ///
   /// Returns [`SyntaxError`] if any nested source is not a valid [`Locator`],
-  /// has malformed `virtual:` / `patch:` syntax, or exceeds [`MAX_PATCH_DEPTH`].
+  /// contains a NUL byte, has malformed `virtual:` / `patch:` syntax, or
+  /// exceeds [`MAX_PATCH_DEPTH`].
   pub fn unwrap_sources(self) -> Result<PatchChain, SyntaxError> {
+    let _ = self.base()?;
     let mut layers = Vec::with_capacity(2);
     let mut current_source = self.source().into_owned();
     layers.push(OwnedPatchLayer {
@@ -415,6 +508,7 @@ impl<'s> Patch<'s> {
       let locator = Locator::parse(&current_source)?;
       let effective = locator.reference().effective()?;
       if let Some(inner) = effective.patch()? {
+        let _ = inner.base()?;
         let next_source = inner.source().into_owned();
         layers.push(OwnedPatchLayer {
           source: next_source.clone(),
@@ -540,6 +634,38 @@ impl<'s> PatchDescriptor<'s> {
   pub fn raw_hash(self) -> Option<&'s str> {
     self.patch.raw_hash()
   }
+
+  /// Unwrap nested `patch:` sources (and intermediate `virtual:` wrappers)
+  /// inside-out, bounded by [`MAX_PATCH_DEPTH`] (accounting for any leading
+  /// repeated `patch:` prefixes).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxError`] if any nested source is malformed or exceeds
+  /// [`MAX_PATCH_DEPTH`].
+  pub fn unwrap_sources(self) -> Result<PatchChain, SyntaxError> {
+    let chain = self.patch.unwrap_sources()?;
+    if self.nesting_depth.saturating_sub(1) + chain.layers.len() > MAX_PATCH_DEPTH {
+      return Err(SyntaxError::new(SyntaxErrorKind::PatchDepthExceeded, 0));
+    }
+    Ok(chain)
+  }
+
+  /// Unwrap all nested `patch:` and `virtual:` layers and strip trailing `::`
+  /// archive bindings to return the innermost effective base [`DecodedLocator`].
+  ///
+  /// Enforces the same [`MAX_PATCH_DEPTH`] total layer budget as
+  /// [`Self::unwrap_sources`].
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SyntaxError`] if any nested source is malformed or exceeds
+  /// [`MAX_PATCH_DEPTH`] / [`crate::ident::MAX_VIRTUAL_DEPTH`].
+  #[inline]
+  pub fn effective_base(self) -> Result<DecodedLocator<'s>, SyntaxError> {
+    let remaining = MAX_PATCH_DEPTH.saturating_sub(self.nesting_depth);
+    self.patch.base()?.effective_locator_with_limit(remaining)
+  }
 }
 
 /// Extract a validated package [`Ident`] from a `node_modules/` path key
@@ -598,14 +724,6 @@ fn has_empty_patch_target(raw_selector: &str) -> bool {
     i += step;
   }
   target_len == 0
-}
-
-/// Extract the first non-empty `hash=...` value from a raw `::params` string.
-#[inline]
-fn raw_hash_from_params(params: &str) -> Option<&str> {
-  params
-    .split('&')
-    .find_map(|item| item.strip_prefix("hash=").filter(|h| !h.is_empty()))
 }
 
 /// Return `true` if the locator reference inside `raw_source` starts with a
@@ -671,24 +789,4 @@ fn starts_with_hex(bytes: &[u8], i: usize, hi: u8, lo: u8) -> bool {
 fn starts_with_encoded_npm(s: &str) -> bool {
   let b = s.as_bytes();
   b.len() >= 6 && &b[..4] == b"npm%" && b[4] == b'3' && matches!(b[5], b'A' | b'a')
-}
-
-/// Parse one `&`-delimited query parameter or flag from `::params`.
-fn parse_param(raw: &str) -> Result<PatchParam<'_>, SyntaxError> {
-  if let Some((raw_key, raw_val)) = raw.split_once('=') {
-    let key = percent_decode_with_offset(raw_key, true, 0)?;
-    let value = percent_decode_with_offset(raw_val, true, raw_key.len() + 1)?;
-    Ok(PatchParam {
-      key,
-      value: Some(value),
-      raw,
-    })
-  } else {
-    let key = percent_decode_with_offset(raw, true, 0)?;
-    Ok(PatchParam {
-      key,
-      value: None,
-      raw,
-    })
-  }
 }
