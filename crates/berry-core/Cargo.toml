@@ -7,7 +7,7 @@ license.workspace     = true
 name                  = "berry"
 readme.workspace      = true
 repository.workspace  = true
-version               = "0.10.0"
+version               = "0.10.1"
 
 [dependencies]
 memchr     = { workspace = true }
