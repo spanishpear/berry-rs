@@ -148,6 +148,7 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "rayon",
  "serde_json",
 ]
 
