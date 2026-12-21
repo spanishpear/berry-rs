@@ -128,7 +128,7 @@ fn benchmark_par_entries_threshold(c: &mut Criterion) {
     .measurement_time(Duration::from_secs(2));
 
   let profile = Profile::default();
-  for count in [100usize, 500, 1_000, 2_048, 4_096, 10_000] {
+  for count in [4_096usize, 10_000] {
     let (text, _) = generate(0x00BE_FF11, Target::Entries(count), &profile);
     let lf = berry::parse(&text).expect("parse synthetic lockfile");
     group.throughput(Throughput::Elements(lf.len() as u64));

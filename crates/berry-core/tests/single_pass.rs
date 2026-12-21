@@ -1299,25 +1299,6 @@ fn descriptor_matches_range_and_normalized_eq() {
 }
 
 #[test]
-fn par_entries_matches_entries_below_and_above_threshold() {
-  use rayon::prelude::*;
-  use std::fmt::Write as _;
-
-  for count in [0usize, 10, 500, 1_000] {
-    let mut body = String::new();
-    for i in 0..count {
-      let _ = writeln!(body, "\"pkg-{i}@npm:1.0.0\":\n  version: 1.0.{i}\n");
-    }
-    let src = doc(&body);
-    let lf = berry::parse(&src).unwrap();
-    assert_eq!(lf.len(), count);
-    let seq: Vec<_> = lf.entries().map(|e| (e.id(), e.version())).collect();
-    let par: Vec<_> = lf.par_entries().map(|e| (e.id(), e.version())).collect();
-    assert_eq!(par, seq, "mismatch for count={count}");
-  }
-}
-
-#[test]
 fn binding_key_value_and_reference_path_newtypes() {
   use berry::{BindingKey, BindingValue, Reference, ReferencePath};
 

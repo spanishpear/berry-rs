@@ -9,9 +9,7 @@ use crate::record::{ArenaLen, ByteOffset, EntryId, EntryRec, MetadataBlock, Sour
 use crate::scan::Preamble;
 use crate::table::{Slabs, SpanSlab};
 use crate::view::EntryView;
-use rayon::iter::plumbing::{
-  Consumer, Folder, Producer, ProducerCallback, UnindexedConsumer, bridge,
-};
+use rayon::iter::plumbing::{Consumer, Producer, ProducerCallback, UnindexedConsumer, bridge};
 use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use std::fmt;
 use std::iter::FusedIterator;
@@ -692,21 +690,14 @@ impl fmt::Debug for Entries<'_> {
   }
 }
 
-/// Entry-count threshold below which [`Lockfile::par_entries`] executes
-/// sequentially on the calling thread without Rayon split or work-stealing overhead.
-const PAR_ENTRIES_SEQ_THRESHOLD: usize = 768;
-
-/// Minimum chunk size once [`Lockfile::par_entries`] runs in parallel, allowing
-/// medium lockfiles (e.g. 1k–4k entries) to saturate all worker threads while
-/// avoiding fine-grained per-entry splitting.
+/// Minimum chunk size for [`Lockfile::par_entries`] so large lockfiles avoid
+/// fine-grained per-entry splitting overhead in Rayon.
 const PAR_ENTRIES_MIN_CHUNK: usize = 128;
 
 /// Ordered parallel iterator over the entries of a [`Lockfile`].
 ///
 /// Splits work directly at segment/row boundaries using a custom Rayon
-/// [`Producer`] rather than performing `O(log segments)` lookup per item, and
-/// automatically stays sequential on small lockfiles below its built-in
-/// parallelism threshold so callers never need a manual length branch.
+/// [`Producer`] rather than performing `O(log segments)` lookup per item.
 #[derive(Clone)]
 pub struct ParEntries<'l> {
   lf: &'l Lockfile<'l>,
@@ -721,12 +712,6 @@ impl<'l> ParallelIterator for ParEntries<'l> {
   where
     C: UnindexedConsumer<Self::Item>,
   {
-    if self.len < PAR_ENTRIES_SEQ_THRESHOLD {
-      return consumer
-        .into_folder()
-        .consume_iter(self.lf.entries())
-        .complete();
-    }
     bridge(self, consumer)
   }
 
@@ -744,12 +729,6 @@ impl IndexedParallelIterator for ParEntries<'_> {
   where
     C: Consumer<Self::Item>,
   {
-    if self.len < PAR_ENTRIES_SEQ_THRESHOLD {
-      return consumer
-        .into_folder()
-        .consume_iter(self.lf.entries())
-        .complete();
-    }
     bridge(self, consumer)
   }
 
@@ -779,11 +758,7 @@ impl<'l> Producer for ParEntriesProducer<'l> {
 
   #[inline]
   fn min_len(&self) -> usize {
-    if self.lf.len() < PAR_ENTRIES_SEQ_THRESHOLD {
-      PAR_ENTRIES_SEQ_THRESHOLD
-    } else {
-      PAR_ENTRIES_MIN_CHUNK
-    }
+    PAR_ENTRIES_MIN_CHUNK
   }
 
   fn into_iter(self) -> Self::IntoIter {
