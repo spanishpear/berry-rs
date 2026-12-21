@@ -12,7 +12,6 @@ mod patch_base;
 mod path_reference;
 mod percent;
 mod reference;
-mod simd;
 
 pub use bindings::{BindingKey, BindingParam, BindingValue, Bindings};
 pub use decoded_locator::DecodedLocator;
@@ -27,10 +26,10 @@ pub use reference::{MAX_VIRTUAL_DEPTH, NpmAlias, Reference, Virtual, WorkspaceSe
 
 use crate::graph::WorkspacePath;
 use crate::record::{ByteLen, MAX_INPUT_LEN, ResProto};
-use simd::{CLASS_NON_ASCII, CLASS_VALID, IDENT_BYTE_CLASS};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use wide::i8x16;
 
 /// Kind of syntax error returned when strictly parsing Yarn descriptors,
 /// locators, references, aliases, or patch specifiers.
@@ -144,6 +143,63 @@ pub fn split_name(full: &str) -> (Option<&str>, &str) {
   (None, full)
 }
 
+/// Lookup table of valid ASCII package ident bytes (`0x21..=0x7E` excluding
+/// `@`, `/`, `:`, `#`, and `\`).
+const IS_VALID_ASCII_IDENT: [bool; 256] = {
+  let mut table = [false; 256];
+  let mut i = 0x21usize;
+  while i < 0x7F {
+    #[allow(clippy::cast_possible_truncation)]
+    let byte = i as u8;
+    table[i] = !matches!(byte, b'@' | b'/' | b':' | b'#' | b'\\');
+    i += 1;
+  }
+  table
+};
+
+/// Return a 16-bit mask where bit `k` is `1` iff `chunk[k]` is not a valid
+/// ASCII ident byte (`<= 0x20`, `>= 0x80`, `@`, `/`, `:`, `#`, `\`, or `0x7F`).
+#[inline]
+fn non_ident_mask_16(chunk: &[u8; 16]) -> u32 {
+  let v = i8x16::from(chunk.map(u8::cast_signed));
+  let bad = v.simd_lt(i8x16::splat(0x21))
+    | v.simd_eq(i8x16::splat(b'@'.cast_signed()))
+    | v.simd_eq(i8x16::splat(b'/'.cast_signed()))
+    | v.simd_eq(i8x16::splat(b':'.cast_signed()))
+    | v.simd_eq(i8x16::splat(b'#'.cast_signed()))
+    | v.simd_eq(i8x16::splat(b'\\'.cast_signed()))
+    | v.simd_eq(i8x16::splat(0x7F));
+  bad.to_bitmask()
+}
+
+/// Advance `i` across contiguous valid ASCII ident bytes using 16-byte SIMD
+/// (`wide::i8x16`), with an overlapping 16-byte tail load when `b.len() >= 16`
+/// and a scalar loop for shorter inputs.
+#[inline]
+fn scan_valid_ident_bytes(b: &[u8], mut i: usize) -> usize {
+  while let Some(chunk) = b.get(i..).and_then(<[u8]>::first_chunk::<16>) {
+    let mask = non_ident_mask_16(chunk);
+    if mask != 0 {
+      return i + mask.trailing_zeros() as usize;
+    }
+    i += 16;
+  }
+  if i < b.len()
+    && let Some(tail) = b.last_chunk::<16>()
+  {
+    let mask = non_ident_mask_16(tail) >> (i - (b.len() - 16));
+    return if mask != 0 {
+      i + mask.trailing_zeros() as usize
+    } else {
+      b.len()
+    };
+  }
+  while i < b.len() && IS_VALID_ASCII_IDENT[b[i] as usize] {
+    i += 1;
+  }
+  i
+}
+
 /// Returns `true` if `bytes` is empty, `"."`, or `".."`.
 #[inline]
 const fn is_empty_or_dot(bytes: &[u8]) -> bool {
@@ -154,42 +210,15 @@ const fn is_empty_or_dot(bytes: &[u8]) -> bool {
 /// `b` and return its end byte offset, or `None` to fall back to the cold path.
 #[inline]
 fn scan_ascii_ident_end(b: &[u8]) -> Option<usize> {
-  let len = b.len();
   if b[0] == b'@' {
-    if len >= 17 {
-      let mut i = 1;
-      while let Some(chunk) = b.get(i..).and_then(<[u8]>::first_chunk::<16>) {
-        let mask = simd::non_valid_mask_16(chunk);
-        if mask != 0 {
-          let slash = i + mask.trailing_zeros() as usize;
-          if b[slash] != b'/' || is_empty_or_dot(&b[1..slash]) {
-            return None;
-          }
-          let rem_mask = mask & (mask - 1);
-          let end = if rem_mask != 0 {
-            i + rem_mask.trailing_zeros() as usize
-          } else {
-            simd::scan_valid_from(b, i + 16)
-          };
-          return (!is_empty_or_dot(&b[slash + 1..end])).then_some(end);
-        }
-        i += 16;
-      }
-      let slash = simd::scan_valid_from(b, i);
-      if slash >= len || b[slash] != b'/' {
-        return None;
-      }
-      let end = simd::scan_valid_from(b, slash + 1);
-      return (!is_empty_or_dot(&b[slash + 1..end])).then_some(end);
-    }
-    let slash = simd::scan_valid_scalar(b, 1);
-    if slash >= len || b[slash] != b'/' || is_empty_or_dot(&b[1..slash]) {
+    let slash = scan_valid_ident_bytes(b, 1);
+    if b.get(slash) != Some(&b'/') || is_empty_or_dot(&b[1..slash]) {
       return None;
     }
-    let end = simd::scan_valid_scalar(b, slash + 1);
+    let end = scan_valid_ident_bytes(b, slash + 1);
     (!is_empty_or_dot(&b[slash + 1..end])).then_some(end)
   } else {
-    let end = simd::scan_valid_from(b, 0);
+    let end = scan_valid_ident_bytes(b, 0);
     (!is_empty_or_dot(&b[..end])).then_some(end)
   }
 }
@@ -207,16 +236,16 @@ fn is_valid_ident_segment(seg: &str) -> bool {
   }
   let mut has_non_ascii = false;
   for &b in bytes {
-    match IDENT_BYTE_CLASS[b as usize] {
-      CLASS_VALID => {}
-      CLASS_NON_ASCII => has_non_ascii = true,
-      _ => return false,
+    if IS_VALID_ASCII_IDENT[b as usize] {
+      continue;
+    }
+    if b >= 0x80 {
+      has_non_ascii = true;
+    } else {
+      return false;
     }
   }
-  if !has_non_ascii {
-    return true;
-  }
-  !seg.chars().any(|c| c.is_whitespace() || c.is_control())
+  !has_non_ascii || !seg.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// A package name as written in the lockfile: `@scope/name` or `name`.

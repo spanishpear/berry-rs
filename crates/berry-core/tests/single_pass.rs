@@ -1358,11 +1358,9 @@ fn binding_key_value_and_reference_path_newtypes() {
 }
 
 #[test]
-fn ident_and_locator_parse_simd_boundary_lengths_and_invalid_bytes() {
+fn ident_and_locator_parse_lengths_and_invalid_bytes() {
   use berry::{Ident, Locator};
 
-  // Exhaustive lengths 0..=64 for unscoped and scoped idents and locators,
-  // covering SIMD 16-byte boundaries at 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64.
   for name_len in 1..=64 {
     let name = "a".repeat(name_len);
     let ident = Ident::parse(&name).expect("valid unscoped ident");
