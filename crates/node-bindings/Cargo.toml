@@ -12,6 +12,7 @@ publish              = false
 crate-type = ["cdylib"]
 
 [dependencies]
+rayon.workspace = true
 berry       = { workspace = true }
 napi        = { workspace = true }
 napi-derive = { workspace = true }
